@@ -4,9 +4,10 @@ Modular server using decoupled controllers for games, downloads, steam, version 
 """
 
 import os
+import secrets
 import sys
 import logging
-from flask import Flask
+from flask import Flask, jsonify, request
 from flask_socketio import SocketIO
 
 # Suppress Werkzeug development server startup banner
@@ -23,6 +24,13 @@ from backend.version_checker import VersionChecker
 from backend.steam import SteamManager
 from backend.cloud_sync import CloudSyncManager
 from backend.achievements import AchievementManager
+from backend.security import (
+    ALLOWED_SOCKET_ORIGINS,
+    ApprovedPathRegistry,
+    OAuthNonceStore,
+    init_api_token,
+    register_security_middleware,
+)
 from backend.controllers import (
     create_games_blueprint,
     create_downloads_blueprint,
@@ -34,17 +42,14 @@ from backend.controllers import (
 )
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'fanta-ofme-secret'
+app.config['SECRET_KEY'] = secrets.token_hex(32)
 
-# Native CORS handler (eliminates external flask_cors dependency)
-@app.after_request
-def add_cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization'
-    response.headers['Access-Control-Allow-Methods'] = 'GET,POST,PUT,DELETE,OPTIONS'
-    return response
+socketio = SocketIO(app, cors_allowed_origins=ALLOWED_SOCKET_ORIGINS, async_mode='threading')
 
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
+api_token = init_api_token()
+approved_paths = ApprovedPathRegistry()
+oauth_nonces = OAuthNonceStore()
+register_security_middleware(app, socketio, api_token, oauth_nonces)
 
 # Initialize Core Services
 config = Config()
@@ -55,7 +60,8 @@ downloader = Downloader(
     download_path=config.get("download_path"),
     max_concurrency=int(config.get("concurrent_downloads", 2)),
     config=config,
-    extractor=extractor
+    extractor=extractor,
+    approved_paths=approved_paths
 )
 version_checker = VersionChecker(
     webhook_url=config.get("webhook_url", ""),
@@ -81,13 +87,23 @@ def on_achievement_unlocked(ach_data):
 
 achievement_manager.set_callback(on_achievement_unlocked)
 
+@app.route('/api/security/approve-path', methods=['POST'])
+def approve_native_path():
+    data = request.get_json(silent=True) or {}
+    raw_path = str(data.get('path') or '').strip()
+    kind = str(data.get('kind') or 'dir').strip().lower()
+    ok, result = approved_paths.add(raw_path, kind=kind)
+    if not ok:
+        return jsonify({"success": False, "error": result}), 400
+    return jsonify({"success": True, "path": result})
+
 # Register Controller Blueprints
-app.register_blueprint(create_games_blueprint(db_manager, config, cloud_sync=cloud_sync))
-app.register_blueprint(create_downloads_blueprint(downloader, extractor, config, socketio))
-app.register_blueprint(create_steam_blueprint(steam_manager, config, db_manager))
+app.register_blueprint(create_games_blueprint(db_manager, config, cloud_sync=cloud_sync, approved_paths=approved_paths))
+app.register_blueprint(create_downloads_blueprint(downloader, extractor, config, socketio, approved_paths=approved_paths))
+app.register_blueprint(create_steam_blueprint(steam_manager, config, db_manager, approved_paths=approved_paths))
 app.register_blueprint(create_version_checker_blueprint(version_checker, db_manager, config, socketio))
 app.register_blueprint(create_settings_blueprint(config, extractor, steam_manager, db_manager, downloader, version_checker))
-app.register_blueprint(create_cloud_blueprint(cloud_sync, config, db_manager))
+app.register_blueprint(create_cloud_blueprint(cloud_sync, config, db_manager, oauth_nonces=oauth_nonces))
 app.register_blueprint(create_achievements_blueprint(achievement_manager, config, db_manager))
 
 # Initial database pre-fetch on startup

@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const exposed = {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+  apiRequest: (opts) => ipcRenderer.invoke('api-request', opts),
+  getBackendToken: () => ipcRenderer.invoke('get-backend-token'),
   minimizeWindow: () => ipcRenderer.send('minimize-window'),
   maximizeWindow: () => ipcRenderer.send('maximize-window'),
   closeWindow: () => ipcRenderer.send('close-window'),

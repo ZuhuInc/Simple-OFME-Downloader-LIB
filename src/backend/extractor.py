@@ -60,6 +60,28 @@ class Extractor:
         return self.is_winrar_available() or self.is_sevenzip_available()
 
     @staticmethod
+    def _safe_extract_zip(zf: zipfile.ZipFile, extract_dir: str, pwd: Optional[bytes] = None) -> None:
+        """Validates all zip entries against path traversal and symlinks before extracting."""
+        dest_root = os.path.realpath(os.path.abspath(extract_dir))
+        dest_cmp = os.path.normcase(dest_root)
+        for zinfo in zf.infolist():
+            member_name = zinfo.filename or ""
+            unix_mode = (zinfo.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise ValueError(f"Refusing symlink zip entry: {member_name}")
+            clean_rel = member_name.replace("\\", "/")
+            if clean_rel.startswith("/") or re.match(r"^[a-zA-Z]:", clean_rel):
+                raise ValueError(f"Refusing absolute zip entry: {member_name}")
+            parts = [p for p in clean_rel.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Refusing path traversal zip entry: {member_name}")
+            target_path = os.path.realpath(os.path.abspath(os.path.join(dest_root, *parts)))
+            target_cmp = os.path.normcase(target_path)
+            if os.path.commonpath([target_cmp, dest_cmp]) != dest_cmp:
+                raise ValueError(f"Zip entry escapes target directory: {member_name}")
+        zf.extractall(dest_root, pwd=pwd)
+
+    @staticmethod
     def get_blocking_processes(target_dir: str) -> List[str]:
         """
         Checks if any active process has its executable inside target_dir.
@@ -205,6 +227,7 @@ class Extractor:
             if alt not in passwords_to_try:
                 passwords_to_try.append(alt)
 
+        unsafe_zip_error = None
         # Method 1: Python zipfile for .zip archives (native, instant, zero GUI dialogs)
         if archive_path.lower().endswith(".zip"):
             try:
@@ -212,7 +235,7 @@ class Extractor:
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     is_encrypted = any(zinfo.flag_bits & 0x1 for zinfo in zf.infolist())
                     if not is_encrypted:
-                        zf.extractall(extract_dir)
+                        self._safe_extract_zip(zf, extract_dir)
                         success = True
                         error_msg = ""
                     else:
@@ -220,14 +243,24 @@ class Extractor:
                             if not p:
                                 continue
                             try:
-                                zf.extractall(extract_dir, pwd=p.encode("utf-8"))
+                                self._safe_extract_zip(zf, extract_dir, pwd=p.encode("utf-8"))
                                 success = True
                                 error_msg = ""
                                 break
+                            except ValueError as ve:
+                                unsafe_zip_error = str(ve)
+                                break
                             except Exception:
                                 pass
+            except ValueError as ve:
+                unsafe_zip_error = str(ve)
             except Exception as e:
                 error_msg = f"Zip extraction error: {e}"
+
+        if unsafe_zip_error:
+            if progress_cb:
+                progress_cb({"status": "error", "error": unsafe_zip_error, "file": archive_name})
+            return {"success": False, "error": unsafe_zip_error}
 
         # Method 2: WinRAR (silent background mode with GUI dialogs suppressed)
         if not success and self.is_winrar_available():
@@ -286,7 +319,7 @@ class Extractor:
         if not success and archive_path.lower().endswith(".zip") and not error_msg:
             try:
                 with zipfile.ZipFile(archive_path, "r") as zf:
-                    zf.extractall(extract_dir)
+                    self._safe_extract_zip(zf, extract_dir)
                 success = True
                 error_msg = ""
             except Exception as e:

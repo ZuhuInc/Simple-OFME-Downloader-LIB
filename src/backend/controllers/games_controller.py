@@ -12,9 +12,14 @@ import sys
 import webbrowser
 from flask import Blueprint, jsonify, request
 from ..runners_manager import RunnersManager
+from ..security import (
+    validate_game_exe,
+    validate_game_location,
+    validate_steam_rungame_url,
+)
 
 
-def create_games_blueprint(db_manager, config, cloud_sync=None):
+def create_games_blueprint(db_manager, config, cloud_sync=None, approved_paths=None):
     bp = Blueprint('games', __name__, url_prefix='/api/games')
 
     @bp.route('', methods=['GET'])
@@ -54,20 +59,27 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
 
     @bp.route('/mark-status', methods=['POST'])
     def mark_game_status():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         game_id = data.get('id')
         title = data.get('title') or game_id
         if not game_id:
             return jsonify({"error": "Missing game id"}), 400
 
+        validated_location = None
+        if 'location' in data and str(data.get('location') or '').strip():
+            ok_loc, loc_res = validate_game_location(str(data['location']), config, approved_paths)
+            if not ok_loc:
+                return jsonify({"success": False, "error": loc_res}), 400
+            validated_location = loc_res
+
         key = title.upper()
         game_state = config.data.get(key, {})
         if 'downloaded' in data:
-            game_state['downloaded'] = data['downloaded']
+            game_state['downloaded'] = bool(data['downloaded'])
         if 'installed_version' in data:
             game_state['version'] = data['installed_version']
         if 'location' in data:
-            game_state['location'] = data['location']
+            game_state['location'] = validated_location if validated_location is not None else ''
 
         config.data[key] = game_state
         config.save()
@@ -76,7 +88,7 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
 
     @bp.route('/remove', methods=['POST'])
     def remove_game():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         game_id = data.get('id', '')
         title = data.get('title', '')
         delete_folder = data.get('delete_folder', False)
@@ -94,13 +106,10 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
                 found_key = k
                 break
 
-        game_location = ""
-        if found_key:
-            game_location = config.data[found_key].get('location', '')
-            del config.data[found_key]
-            config.save()
+        game_location = config.data[found_key].get('location', '') if found_key else ""
 
-        # Strict safety protections: never delete root drives or base games directories
+        # Strict canonical validation before removing config or deleting files
+        validated_delete_target = None
         if delete_folder and game_location:
             protected_roots = {
                 "", "c:\\", "d:\\", "e:\\",
@@ -121,14 +130,23 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
             else:
                 target_to_delete = game_location
 
-            # Double-check target is valid, existing, and NOT protected
-            if target_to_delete and os.path.normpath(target_to_delete).lower() not in protected_roots:
-                if os.path.exists(target_to_delete) and os.path.isdir(target_to_delete):
-                    try:
-                        shutil.rmtree(target_to_delete, ignore_errors=True)
-                        print(f"[Games] Safely deleted specific game subfolder: {target_to_delete}")
-                    except Exception as e:
-                        print(f"[Games] Error deleting game subfolder: {e}")
+            if target_to_delete:
+                ok_del, del_res = validate_game_location(target_to_delete, config, approved_paths)
+                if not ok_del:
+                    return jsonify({"success": False, "error": del_res}), 400
+                if os.path.normpath(del_res).lower() not in protected_roots:
+                    validated_delete_target = del_res
+
+        if found_key:
+            del config.data[found_key]
+            config.save()
+
+        if validated_delete_target and os.path.exists(validated_delete_target) and os.path.isdir(validated_delete_target):
+            try:
+                shutil.rmtree(validated_delete_target, ignore_errors=True)
+                print(f"[Games] Safely deleted specific game subfolder: {validated_delete_target}")
+            except Exception as e:
+                print(f"[Games] Error deleting game subfolder: {e}")
 
         db_manager.update_installed_states(config.data)
         return jsonify({"success": True, "removed": found_key or title})
@@ -360,11 +378,18 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
         if not isinstance(record, dict):
             record = {}
 
+        validated_exe = ""
+        if exe_path:
+            ok_exe, exe_res = validate_game_exe(exe_path, location or '', config, approved_paths)
+            if not ok_exe:
+                return jsonify({"success": False, "error": exe_res}), 400
+            validated_exe = exe_res
+
         record['preferred_runner'] = runner_id
         runner_exes = record.get('runner_exes') if isinstance(record.get('runner_exes'), dict) else {}
-        if exe_path:
-            runner_exes[runner_id] = os.path.normpath(exe_path)
-            record['exe_path'] = runner_exes[runner_id]
+        if validated_exe:
+            runner_exes[runner_id] = validated_exe
+            record['exe_path'] = validated_exe
         elif runner_id in runner_exes and os.path.isfile(runner_exes[runner_id]):
             record['exe_path'] = runner_exes[runner_id]
         record['runner_exes'] = runner_exes
@@ -408,12 +433,22 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
         if not runner_def:
             return jsonify({"success": False, "error": f"Runner '{runner_id}' not found for game"}), 404
 
-        _, detected_location = _find_config_key_and_location(matched_game.title, matched_game.id, matched_game)
-        found_key, _ = _find_config_key_and_location(matched_game.title, matched_game.id, matched_game)
-        location = data.get('location') or detected_location or matched_game.location or ''
+        found_key, detected_location = _find_config_key_and_location(matched_game.title, matched_game.id, matched_game)
+        location = detected_location or matched_game.location or ''
+        req_location = str(data.get('location') or '').strip()
+        if not location and req_location:
+            ok_req_loc, req_loc_res = validate_game_location(req_location, config, approved_paths)
+            if not ok_req_loc:
+                return jsonify({"success": False, "error": req_loc_res}), 400
+            location = req_loc_res
 
         if not location or not os.path.exists(location):
             return jsonify({"success": False, "error": "Game installation folder not found. Please download the game first before installing runners."}), 404
+
+        ok_loc, loc_res = validate_game_location(location, config, approved_paths)
+        if not ok_loc:
+            return jsonify({"success": False, "error": loc_res}), 400
+        location = loc_res
 
         res = RunnersManager.install_or_update_runner(location, runner_def)
         if res.get("success") and found_key and res.get("primary_exe"):
@@ -519,9 +554,11 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
 
         game_data = config.data.get(found_key, {}) if found_key else {}
 
-        # 1. Check if launched via Steam
-        steam_url = data.get('steam_url') or game_data.get('steam_url')
+        # 1. Check if launched via Steam (server-side state only, never raw request steam_url)
+        steam_url = game_data.get('steam_url')
         if steam_url and not direct_only and not runner_id:
+            if not validate_steam_rungame_url(str(steam_url)):
+                return jsonify({"success": False, "error": "Invalid stored Steam launch URL"}), 400
             try:
                 if sys.platform == 'win32' and hasattr(os, 'startfile'):
                     os.startfile(steam_url)
@@ -551,7 +588,7 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
         chosen_runner = None
         if runner_id:
             chosen_runner = next((r for r in game_runners if r.get('id') == runner_id), None)
-        elif not data.get('exe_path') and not game_data.get('exe_path') and game_runners:
+        elif not game_data.get('exe_path') and game_runners:
             # Check if there is a preferred runner stored
             pref_id = game_data.get('preferred_runner')
             if pref_id:
@@ -560,8 +597,7 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
                 chosen_runner = game_runners[0]
 
         _, detected_loc = _find_config_key_and_location(title, game_id, matched_game)
-        req_loc = data.get('location')
-        location = (req_loc if req_loc and os.path.exists(req_loc) else '') or detected_loc or game_data.get('location')
+        location = detected_loc or game_data.get('location')
 
         if chosen_runner and location:
             rel_p = chosen_runner.get('rel_path', '')
@@ -625,7 +661,7 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
                 }), 404
 
         if not target_exe:
-            target_exe = data.get('exe_path') or game_data.get('exe_path')
+            target_exe = game_data.get('exe_path')
 
         if not target_exe or not os.path.exists(target_exe):
             possible_locations = []
@@ -666,6 +702,14 @@ def create_games_blueprint(db_manager, config, cloud_sync=None):
                 "success": False,
                 "error": f"Could not find game executable for '{title}'. Please check the installation folder in settings."
             }), 404
+
+        ok_exe, exe_res = validate_game_exe(target_exe, location or '', config, approved_paths)
+        if not ok_exe:
+            return jsonify({
+                "success": False,
+                "error": exe_res
+            }), 403
+        target_exe = exe_res
 
         # Cache found exe_path in config.data
         if found_key:

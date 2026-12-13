@@ -1,10 +1,87 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const crypto = require('crypto');
+const http = require('http');
 const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const https = require('https');
 const { autoUpdater } = require('electron-updater');
+
+// Per-session API authentication token (transmitted via stdin pipe, never saved to disk)
+const backendApiToken = crypto.randomBytes(32).toString('hex');
+const BACKEND_PORT = 5004;
+
+function backendHttpRequest(method, endpoint, body = null) {
+  return new Promise((resolve, reject) => {
+    if (typeof endpoint !== 'string' || !endpoint.startsWith('/api/') || /[\r\n]/.test(endpoint)) {
+      return reject(new Error('Invalid API endpoint'));
+    }
+    const cleanMethod = String(method || 'GET').toUpperCase();
+    if (!['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'].includes(cleanMethod)) {
+      return reject(new Error('Unsupported HTTP method'));
+    }
+
+    let payload = null;
+    if (body !== null && body !== undefined) {
+      payload = typeof body === 'string' ? body : JSON.stringify(body);
+    }
+
+    const headers = {
+      Authorization: `Bearer ${backendApiToken}`,
+      Accept: 'application/json'
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+    }
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: BACKEND_PORT,
+        path: endpoint,
+        method: cleanMethod,
+        headers,
+        timeout: 120000
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : {};
+          } catch {
+            parsed = { error: res.statusMessage || 'Invalid backend response' };
+          }
+          const ok = res.statusCode >= 200 && res.statusCode < 300;
+          resolve({
+            ok,
+            status: res.statusCode || 500,
+            data: ok ? parsed : null,
+            error: ok ? null : (parsed?.error || `HTTP ${res.statusCode}`)
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Backend request timed out'));
+    });
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    if (payload !== null) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
 
 // Configure autoUpdater settings (Notify only, download on user click)
 autoUpdater.autoDownload = false;
@@ -423,14 +500,21 @@ function startBackend() {
   try {
     pythonProcess = spawn(pythonExe, args, {
       cwd: cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
         PYTHONUNBUFFERED: '1',
-        FANTA_BACKEND_PORT: '5004',
+        FANTA_BACKEND_PORT: String(BACKEND_PORT),
+        FANTA_REQUIRE_AUTH: '1',
         FANTA_SOURCE_MODE: sourceMode ? '1' : '0',
         FANTA_APP_VERSION: app.getVersion()
       }
     });
+
+    if (pythonProcess.stdin) {
+      pythonProcess.stdin.write(`FANTA_API_TOKEN=${backendApiToken}\n`);
+      pythonProcess.stdin.end();
+    }
 
     pythonProcess.stdout.on('data', (data) => {
       const raw = data.toString();
@@ -604,7 +688,11 @@ ipcMain.handle('select-directory', async (event, defaultPath) => {
   }
   const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
   if (!result.canceled && result.filePaths.length > 0) {
-    return result.filePaths[0];
+    const picked = result.filePaths[0];
+    try {
+      await backendHttpRequest('POST', '/api/security/approve-path', { path: picked, kind: 'dir' });
+    } catch (_) {}
+    return picked;
   }
   return null;
 });
@@ -623,10 +711,20 @@ ipcMain.handle('select-file', async (event, options = {}) => {
   }
   const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
   if (!result.canceled && result.filePaths.length > 0) {
-    return result.filePaths[0];
+    const picked = result.filePaths[0];
+    try {
+      await backendHttpRequest('POST', '/api/security/approve-path', { path: picked, kind: 'file' });
+    } catch (_) {}
+    return picked;
   }
   return null;
 });
+
+ipcMain.handle('api-request', async (event, opts = {}) => {
+  return await backendHttpRequest(opts.method || 'GET', opts.endpoint || '', opts.body ?? null);
+});
+
+ipcMain.handle('get-backend-token', () => backendApiToken);
 
 ipcMain.handle('open-path', async (event, targetPath) => {
   if (!targetPath) return false;

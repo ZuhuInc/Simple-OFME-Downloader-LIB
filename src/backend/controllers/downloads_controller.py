@@ -9,9 +9,28 @@ import shutil
 import threading
 from typing import Any
 from flask import Blueprint, jsonify, request
+from ..security import validate_archive_path, validate_download_url, validate_extract_dir
 
-def create_downloads_blueprint(downloader, extractor, config, socketio):
+_ALLOWED_DOWNLOAD_META_KEYS = {
+    "game_id", "title", "version", "type", "part_index", "total_parts",
+    "is_fh2", "host", "origin_url", "auto_extract", "auto_delete_archive",
+    "extract_dir",
+}
+
+
+def create_downloads_blueprint(downloader, extractor, config, socketio, approved_paths=None):
     bp = Blueprint('downloads', __name__, url_prefix='/api')
+
+    def _lookup_existing_location(title: str) -> str:
+        if config and hasattr(config, "data") and title:
+            norm_title = re.sub(r'[^a-zA-Z0-9]', '', title).lower()
+            for k, v in config.data.items():
+                if not isinstance(v, dict):
+                    continue
+                k_norm = re.sub(r'[^a-zA-Z0-9]', '', k).lower()
+                if k.upper() == title.upper() or k_norm == norm_title:
+                    return v.get("location") or ""
+        return ""
 
     @bp.route('/downloads', methods=['GET'])
     def get_downloads():
@@ -19,14 +38,37 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
 
     @bp.route('/downloads/add', methods=['POST'])
     def add_download():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         url = data.get('url')
         if not url:
             return jsonify({"error": "Missing URL"}), 400
 
+        ok_url, url_res = validate_download_url(url)
+        if not ok_url:
+            return jsonify({"success": False, "error": url_res}), 400
+
         filename = data.get('filename')
-        meta = data.get('meta', {})
-        job_id = downloader.add_job(url, filename, meta)
+        raw_meta = data.get('meta') or {}
+        if not isinstance(raw_meta, dict):
+            raw_meta = {}
+        sanitized_meta = {k: raw_meta[k] for k in _ALLOWED_DOWNLOAD_META_KEYS if k in raw_meta}
+
+        custom_extract_dir = str(sanitized_meta.get('extract_dir') or '').strip()
+        if custom_extract_dir:
+            existing_loc = _lookup_existing_location(str(sanitized_meta.get('title') or ''))
+            ok_dir, dir_res = validate_extract_dir(
+                custom_extract_dir,
+                config,
+                approved_registry=approved_paths,
+                existing_game_location=existing_loc,
+            )
+            if not ok_dir:
+                return jsonify({"success": False, "error": dir_res}), 400
+            sanitized_meta['extract_dir'] = dir_res
+        elif 'extract_dir' in sanitized_meta:
+            sanitized_meta.pop('extract_dir', None)
+
+        job_id = downloader.add_job(url_res, filename, sanitized_meta)
         return jsonify({"success": True, "job_id": job_id})
 
     @bp.route('/downloads/pause', methods=['POST'])
@@ -52,15 +94,20 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
 
     @bp.route('/downloads/retry', methods=['POST'])
     def retry_download():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         job_id = data.get('job_id')
         new_url = data.get('url')
+        if new_url:
+            ok_url, url_res = validate_download_url(new_url)
+            if not ok_url:
+                return jsonify({"success": False, "error": url_res}), 400
+            new_url = url_res
         success = downloader.retry_job(job_id, new_url)
         return jsonify({"success": success})
 
     @bp.route('/downloads/switch-source', methods=['POST'])
     def switch_download_source():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         job_id = data.get('job_id')
         new_host = data.get('new_host', '').strip()
         part_urls = data.get('part_urls')
@@ -68,6 +115,16 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
         switch_all_parts = bool(data.get('switch_all_parts', True))
         if not job_id or not new_host:
             return jsonify({"success": False, "error": "Missing job_id or new_host"}), 400
+        if isinstance(part_urls, list):
+            for pu in part_urls:
+                if pu:
+                    ok_pu, pu_err = validate_download_url(str(pu))
+                    if not ok_pu:
+                        return jsonify({"success": False, "error": pu_err}), 400
+        if fix_url:
+            ok_fx, fx_err = validate_download_url(str(fix_url))
+            if not ok_fx:
+                return jsonify({"success": False, "error": fx_err}), 400
         res = downloader.switch_job_source(
             job_id=job_id,
             new_host=new_host,
@@ -245,7 +302,7 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
 
     @bp.route('/extract', methods=['POST'])
     def extract_archive():
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         job_id = data.get('job_id')
         archive_path = data.get('archive_path')
         title = data.get('title', '')
@@ -255,6 +312,11 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
 
         if not archive_path:
             return jsonify({"error": "Missing archive_path"}), 400
+
+        ok_arc, arc_res = validate_archive_path(archive_path, config, downloader=downloader, approved_registry=approved_paths)
+        if not ok_arc:
+            return jsonify({"success": False, "error": arc_res}), 400
+        archive_path = arc_res
 
         # Match job(s) in downloader.jobs to update card status in UI (skip cancelled jobs)
         matching_jobs = []
@@ -281,14 +343,7 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
         is_fix = ("fix" in os.path.basename(archive_path).lower()) or ("_fix." in archive_path.lower())
 
         # Check existing game install location from Data.json
-        existing_location = None
-        if config and hasattr(config, "data") and title:
-            norm_title = re.sub(r'[^a-zA-Z0-9]', '', title).lower()
-            for k, v in config.data.items():
-                k_norm = re.sub(r'[^a-zA-Z0-9]', '', k).lower()
-                if k.upper() == title.upper() or k_norm == norm_title:
-                    existing_location = v.get("location")
-                    break
+        existing_location = _lookup_existing_location(title)
 
         default_base = (
             config.get("default_download_path") or
@@ -297,7 +352,15 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
         )
 
         if custom_extract_dir:
-            extract_dir = custom_extract_dir
+            ok_dir, dir_res = validate_extract_dir(
+                str(custom_extract_dir).strip(),
+                config,
+                approved_registry=approved_paths,
+                existing_game_location=existing_location,
+            )
+            if not ok_dir:
+                return jsonify({"success": False, "error": dir_res}), 400
+            extract_dir = dir_res
         elif is_fix:
             extract_dir = existing_location if (existing_location and os.path.isdir(existing_location)) else os.path.join(default_base, title)
         else:
@@ -306,6 +369,16 @@ def create_downloads_blueprint(downloader, extractor, config, socketio):
                 extract_dir = parent_dir if (parent_dir and (os.path.exists(parent_dir) or len(parent_dir) <= 3)) else existing_location
             else:
                 extract_dir = default_base
+
+        ok_final, final_dir = validate_extract_dir(
+            extract_dir,
+            config,
+            approved_registry=approved_paths,
+            existing_game_location=existing_location,
+        )
+        if not ok_final:
+            return jsonify({"success": False, "error": final_dir}), 400
+        extract_dir = final_dir
 
         # Notify initial extracting status
         for mj in matching_jobs:

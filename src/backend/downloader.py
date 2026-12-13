@@ -12,6 +12,11 @@ import threading
 import requests
 from typing import Callable, Optional, Dict, Any, List
 
+try:
+    from .security import validate_download_url, validate_extract_dir
+except ImportError:
+    from backend.security import validate_download_url, validate_extract_dir
+
 
 def sanitize_filename(filename: str) -> str:
     """Sanitizes filename for Windows filesystems, preventing illegal characters and NTFS alternate data streams."""
@@ -68,10 +73,12 @@ class Downloader:
         download_path: Optional[str] = None,
         max_concurrency: int = 2,
         config: Optional[Any] = None,
-        extractor: Optional[Any] = None
+        extractor: Optional[Any] = None,
+        approved_paths: Optional[Any] = None
     ):
         self.config = config
         self.extractor = extractor
+        self.approved_paths = approved_paths
         default_dl = os.path.join(os.path.expanduser("~"), "Downloads", "OFME")
         self.download_path = download_path or default_dl
         try:
@@ -433,6 +440,16 @@ class Downloader:
         print(f"[Downloader] [{job.id}] Starting download process for '{title}'", flush=True)
         print(f"[Downloader] [{job.id}] Input URL: {job.url}", flush=True)
         print(f"[Downloader] [{job.id}] Destination: {job.dest_file}", flush=True)
+
+        # Security: Re-validate download URL against SSRF before resolving/connecting
+        ok_url, url_err = validate_download_url(job.url)
+        if not ok_url:
+            if not self._is_job_superseded(job):
+                job.status = "error"
+                job.error_msg = f"Blocked download URL: {url_err}"
+                print(f"[Downloader] [{job.id}] ERROR: {job.error_msg}", flush=True)
+                self._notify(job)
+            return
 
         # 1. Resolve host link to direct CDN download stream
         download_url = job.url
@@ -810,6 +827,26 @@ class Downloader:
                     delete_after = self.config.get("auto_delete_archive", True) if self.config else True
 
                 print(f"[Downloader] [{job.id}] Destination folder: {extract_dir} (is_fix={is_fix}, delete_after={delete_after})", flush=True)
+
+                # Security: Validate extraction destination against allowed library roots / existing game location
+                ok_ed, ed_res = validate_extract_dir(
+                    extract_dir,
+                    self.config,
+                    approved_registry=self.approved_paths,
+                    existing_game_location=existing_location,
+                )
+                if not ok_ed:
+                    for sj in sibling_jobs:
+                        sj.status = "completed"
+                        sj.progress = 100.0
+                        sj.speed_bytes = 0
+                        sj.eta = "Done (Extraction Blocked)"
+                        sj.error_msg = f"Extraction blocked: {ed_res}"
+                        self._notify(sj)
+                    print(f"[Downloader] [{job.id}] Extraction blocked: {ed_res}", flush=True)
+                    print(f"[Downloader] [{job.id}] ==========================================\n", flush=True)
+                    return
+                extract_dir = ed_res
 
                 def on_extract_progress(info):
                     pass
