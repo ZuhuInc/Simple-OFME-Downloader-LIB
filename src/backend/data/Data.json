@@ -613,16 +613,16 @@
         "category": "General"
     },
     "Hytale": {
-        "version": "0.5.2",
+        "version": "0.8.1",
         "host": "GoFile",
         "approx_size": "8GB",
         "description": "The Minecraft KnockOff you should not pay for is set out on an adventure built for both creation and play. Hytale blends the freedom of a sandbox with the momentum of an RPG: explore a procedurally generated world full of dungeons, secrets, and a variety of creatures, then shape it block by block.",
         "thumbnail": "https://raw.githubusercontent.com/ZuhuInc/Simple-OFME-Downloader-LIB/main/Assets/Hytale.png",
         "origin_url": "https://online-fix.me/games/adventures/17984-hytale-po-seti.html",
         "parts": [
-            "https://gofile.io/d/zcYHjk"
+            "https://gofile.io/d/19b7KtTM"
         ],
-        "fix_url": "https://gofile.io/d/UlROJC",
+        "fix_url": "https://gofile.io/d/WUlbSoNO",
         "category": "General"
     },
     "KEEP GAMBLING": {
@@ -2206,14 +2206,14 @@
         "category": "General"
     },
     "Paralives": {
-        "version": "0.1.8",
+        "version": "0.1.10b",
         "host": "GoFile",
-        "approx_size": "5.22GB",
+        "approx_size": "6.68GB",
         "description": "Hop on, we’re leaving, and your new life awaits! Paralives is a sandbox lifesimulationgame with a great cast of Townies to meet, as well as a vibrant open-worldtown to explore and make your own. You will feel right at home, should you choose toCoffee Talk Tokyo.",
         "thumbnail": "https://shared.steamstatic.com/store_item_assets/steam/apps/1118520/cd9ef5d9d08f42262c1243269b19954d8924a0d1/library_600x900_2x.jpg?t=1752091036",
         "origin_url": "https://steamrip.com/paralives-free-download/",
         "parts": [
-            "https://gofile.io/d/6cH8E8kK"
+            "https://gofile.io/d/ZWTdwoh1"
         ],
         "fix_url": "",
         "category": "General"
@@ -3708,6 +3708,19 @@
             "https://gofile.io/d/8CwQedPB"
         ],
         "fix_url": "",
+        "category": "General"
+    },
+    "Meltdown Crew": {
+        "version": "192",
+        "host": "GoFile",
+        "approx_size": "1 GB",
+        "description": "No description available.",
+        "thumbnail": "https://shared.steamstatic.com/store_item_assets/steam/apps/4824220/337565c49ba314a1d007a587e89cf317d03e56f3/library_capsule_2x.jpg?t=1792414028",
+        "origin_url": "https://online-fix.me/games/simulator/18320-meltdown-crew-po-seti.html",
+        "parts": [
+            "https://gofile.io/d/k5ahBu2E"
+        ],
+        "fix_url": "https://gofile.io/d/6ykBi3Et",
         "category": "General"
     }
 }
