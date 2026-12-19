@@ -3756,5 +3756,18 @@
         ],
         "fix_url": "https://gofile.io/d/y4LVB27T",
         "category": "General"
+    },
+    "PC Store Together": {
+        "version": "1.4.5",
+        "host": "GoFile",
+        "approx_size": "2 GB",
+        "description": "Run your own PC shop with friends! Build and repair computers, diagnose faulty parts, stock shelves, set prices, sell hardware and custom PCs, serve customers, manage orders, upgrade your store, unlock new components and grow your business together.",
+        "thumbnail": "https://shared.steamstatic.com/store_item_assets/steam/apps/4990940/3c0c84ad3c2b8486ca4a4b8807c2f9126333892d/library_capsule_2x.jpg?t=1793850280",
+        "origin_url": "https://online-fix.me/games/sandbox/18314-pc-store-together-po-seti.html",
+        "parts": [
+            "https://gofile.io/d/XKp5tGJI"
+        ],
+        "fix_url": "https://gofile.io/d/HrghtTRd",
+        "category": "General"
     }
 }
