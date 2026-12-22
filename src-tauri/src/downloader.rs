@@ -3,6 +3,7 @@ use crate::config::{get_default_games_dir, get_home_dir, ConfigManager};
 use crate::database::normalize_key;
 use crate::extractor::{parse_multipart_number, ExtractOptions, Extractor, DEFAULT_RAR_PASSWORD};
 use crate::resolver::{extract_content_disposition_filename, format_cookie_header, resolve_url, GoFileResolver};
+use crate::security;
 use crate::{find_installed_game_key, AppState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -649,6 +650,15 @@ impl DownloadManager {
             .collect()
     }
 
+    pub fn get_registered_dest_files(&self) -> Vec<String> {
+        let st = self.inner.lock().unwrap();
+        st.jobs
+            .iter()
+            .filter(|j| !j.dest_file.trim().is_empty())
+            .map(|j| j.dest_file.clone())
+            .collect()
+    }
+
     pub fn pause_job(&self, app: &AppHandle, job_id: &str) -> bool {
         let updated = {
             let mut st = self.inner.lock().unwrap();
@@ -1185,6 +1195,23 @@ impl DownloadManager {
             Some("info"),
         );
 
+        // Security: re-validate download URL against SSRF before resolving/connecting
+        if let Err(url_err) = security::validate_download_url(&job.url) {
+            if !self.is_superseded(job_id, gen, control) {
+                let msg = format!("Blocked download URL: {}", url_err);
+                backend::broadcast_log(
+                    app,
+                    &format!("[Downloader] [{}] ERROR: {}", job_id, msg),
+                    Some("danger"),
+                );
+                self.update_and_emit(app, job_id, gen, |j| {
+                    j.status = "error".to_string();
+                    j.error_msg = msg.clone();
+                });
+            }
+            return;
+        }
+
         // Step 1: Resolve host link
         self.update_and_emit(app, job_id, gen, |j| j.status = "resolving".to_string());
         backend::broadcast_log(
@@ -1253,6 +1280,22 @@ impl DownloadManager {
             return;
         }
 
+        if let Err(url_err) = security::validate_download_url(&download_url) {
+            if !self.is_superseded(job_id, gen, control) {
+                let msg = format!("Blocked resolved download URL: {}", url_err);
+                backend::broadcast_log(
+                    app,
+                    &format!("[Downloader] [{}] ERROR: {}", job_id, msg),
+                    Some("danger"),
+                );
+                self.update_and_emit(app, job_id, gen, |j| {
+                    j.status = "error".to_string();
+                    j.error_msg = msg.clone();
+                });
+            }
+            return;
+        }
+
         if self.is_superseded(job_id, gen, control) {
             return;
         }
@@ -1299,6 +1342,15 @@ impl DownloadManager {
         if !already_complete {
             let client = match reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 {
+                        return attempt.error("Too many redirects");
+                    }
+                    if let Err(err) = security::validate_download_url(attempt.url().as_str()) {
+                        return attempt.error(format!("Blocked redirect target: {}", err));
+                    }
+                    attempt.follow()
+                }))
                 .build()
             {
                 Ok(c) => c,
@@ -1746,32 +1798,25 @@ impl DownloadManager {
         let custom_extract_dir = latest_job
             .meta
             .get("extract_dir")
-            .or_else(|| latest_job.meta.get("custom_location"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (extractor_inst, mut extract_dir, rar_pwd, cg_pwd) = {
+        let (extractor_inst, mut extract_dir, rar_pwd, cg_pwd, existing_loc) = {
             let state = app.state::<AppState>();
             let mut cfg = state.config.lock().unwrap();
             cfg.reload_if_changed();
             let ext = Extractor::from_config(&cfg);
-            let existing_loc = find_installed_game_key(&cfg.installed_games, &title, "")
-                .and_then(|fk| {
+            let existing_loc = find_installed_game_key(&cfg.installed_games, &title, "").and_then(
+                |fk| {
                     cfg.installed_games
                         .get(&fk)
                         .and_then(|v| v.get("location"))
                         .and_then(|l| l.as_str())
                         .map(str::to_string)
-                })
-                .or_else(|| {
-                    latest_job
-                        .meta
-                        .get("location")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                });
+                },
+            );
 
             let default_base = {
                 let def_dl = cfg.get_str("default_download_path");
@@ -1810,7 +1855,7 @@ impl DownloadManager {
 
             let rar_p = cfg.get_str("rar_password");
             let cg_p = cfg.get_str("cg_password");
-            (ext, resolved_dir, rar_p, cg_p)
+            (ext, resolved_dir, rar_p, cg_p, existing_loc)
         };
 
         let title_lower = title.to_ascii_lowercase();
@@ -1822,6 +1867,42 @@ impl DownloadManager {
                 extract_dir = extract_dir.join(&title);
             }
         }
+
+        // Security: validate extraction destination against allowed library roots / existing game location
+        let validated_extract_dir = {
+            let state = app.state::<AppState>();
+            let cfg = state.config.lock().unwrap();
+            security::validate_extract_dir(
+                &extract_dir.to_string_lossy(),
+                &cfg,
+                Some(&state.approved_paths),
+                existing_loc.as_deref(),
+            )
+        };
+        let extract_dir = match validated_extract_dir {
+            Ok(p) => p,
+            Err(ed_res) => {
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    for sj_id in &sibling_ids {
+                        if let Some(sj) = st.jobs.iter_mut().find(|j| &j.id == sj_id) {
+                            sj.status = "completed".to_string();
+                            sj.progress = 100.0;
+                            sj.speed_bytes = 0;
+                            sj.eta = "Done (Extraction Blocked)".to_string();
+                            sj.error_msg = format!("Extraction blocked: {}", ed_res);
+                            Self::emit_progress(app, &sj.to_json());
+                        }
+                    }
+                }
+                backend::broadcast_log(
+                    app,
+                    &format!("[Downloader] [{}] Extraction blocked: {}", job_id, ed_res),
+                    Some("danger"),
+                );
+                return;
+            }
+        };
 
         let origin_lower = latest_job
             .meta

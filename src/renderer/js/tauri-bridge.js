@@ -53,6 +53,8 @@
 
     const exposed = {
         getAppVersion: () => invoke('get_app_version'),
+        apiRequest: (opts) => invoke('backend_api_request', { opts: opts || {} }),
+        getBackendToken: () => invoke('get_backend_token'),
         minimizeWindow: () => {
             const win = currentWin();
             if (win) win.minimize().catch((e) => console.warn('[TauriBridge] minimize error:', e));

@@ -4,6 +4,7 @@ mod database;
 mod downloader;
 mod extractor;
 mod resolver;
+mod security;
 mod steam;
 mod updater;
 
@@ -33,6 +34,8 @@ pub struct AppState {
     pub config: Mutex<config::ConfigManager>,
     pub database: Mutex<database::DatabaseManager>,
     pub downloader: Arc<downloader::DownloadManager>,
+    pub backend_api_token: String,
+    pub approved_paths: security::ApprovedPathRegistry,
 }
 
 impl Default for AppState {
@@ -46,8 +49,18 @@ impl Default for AppState {
             config: Mutex::new(config::ConfigManager::default()),
             database: Mutex::new(database::DatabaseManager::default()),
             downloader: Arc::new(downloader::DownloadManager::default()),
+            backend_api_token: security::generate_api_token(),
+            approved_paths: security::ApprovedPathRegistry::default(),
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BackendApiRequestOptions {
+    method: Option<String>,
+    endpoint: Option<String>,
+    body: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -87,7 +100,7 @@ fn resolve_dialog_default_path(raw_path: Option<String>) -> Option<PathBuf> {
 
 fn open_in_file_manager(raw_path: &str, select_file: bool) -> bool {
     let trimmed = raw_path.trim().replace('/', "\\");
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || security::has_raw_unc_or_device_prefix(&trimmed) {
         return false;
     }
 
@@ -146,7 +159,26 @@ fn get_initial_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
 }
 
 #[tauri::command]
-async fn select_directory(app: AppHandle, default_path: Option<String>) -> Result<Option<String>, String> {
+fn get_backend_token(state: State<'_, AppState>) -> String {
+    state.backend_api_token.clone()
+}
+
+#[tauri::command]
+async fn backend_api_request(
+    state: State<'_, AppState>,
+    opts: BackendApiRequestOptions,
+) -> Result<Value, String> {
+    let method = opts.method.unwrap_or_else(|| "GET".to_string());
+    let endpoint = opts.endpoint.unwrap_or_default();
+    backend::backend_http_request(&state.backend_api_token, &method, &endpoint, opts.body).await
+}
+
+#[tauri::command]
+async fn select_directory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
     let mut dialog_builder = app.dialog().file();
     if let Some(mut start) = resolve_dialog_default_path(default_path) {
         if start.is_file() {
@@ -161,14 +193,22 @@ async fn select_directory(app: AppHandle, default_path: Option<String>) -> Resul
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(picked
+    let result = picked
         .and_then(|fp| fp.into_path().ok())
-        .map(|p| p.to_string_lossy().to_string()))
+        .map(|p| p.to_string_lossy().to_string());
+
+    if let Some(ref p) = result {
+        let _ = state.approved_paths.add(p, "dir");
+        backend::approve_backend_path(&state.backend_api_token, p, "dir").await;
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
 async fn select_file(
     app: AppHandle,
+    state: State<'_, AppState>,
     options: Option<SelectFileOptions>,
 ) -> Result<Option<String>, String> {
     let opts = options.unwrap_or_default();
@@ -198,9 +238,16 @@ async fn select_file(
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(picked
+    let result = picked
         .and_then(|fp| fp.into_path().ok())
-        .map(|p| p.to_string_lossy().to_string()))
+        .map(|p| p.to_string_lossy().to_string());
+
+    if let Some(ref p) = result {
+        let _ = state.approved_paths.add(p, "file");
+        backend::approve_backend_path(&state.backend_api_token, p, "file").await;
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -216,8 +263,14 @@ fn show_item_in_folder(item_path: String) -> bool {
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) -> bool {
     let clean = url.trim().to_string();
+    if clean.is_empty() || clean.contains('\r') || clean.contains('\n') {
+        return false;
+    }
     let lower = clean.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("steam://")) {
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || security::validate_steam_rungame_url(&clean);
+    if !allowed {
         return false;
     }
 
@@ -227,6 +280,12 @@ fn open_external(app: AppHandle, url: String) -> bool {
 
     #[cfg(target_os = "windows")]
     {
+        if clean
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '%'))
+        {
+            return false;
+        }
         return Command::new("cmd")
             .args(["/C", "start", "", &clean])
             .spawn()
@@ -404,6 +463,19 @@ fn rust_mark_game_status(
 
     let mut cfg = state.config.lock().unwrap();
     cfg.reload_if_changed();
+
+    let validated_location = if let Some(loc_val) = payload.get("location") {
+        let raw_loc = loc_val.as_str().unwrap_or("").trim();
+        if raw_loc.is_empty() {
+            Some(String::new())
+        } else {
+            let canon = security::validate_game_location(raw_loc, &cfg, Some(&state.approved_paths))?;
+            Some(canon.to_string_lossy().to_string())
+        }
+    } else {
+        None
+    };
+
     let key = title.to_uppercase();
     let mut game_state = cfg
         .installed_games
@@ -413,13 +485,22 @@ fn rust_mark_game_status(
         .unwrap_or_default();
 
     if let Some(dl) = payload.get("downloaded") {
-        game_state.insert("downloaded".into(), dl.clone());
+        let dl_bool = match dl {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            Value::String(s) => {
+                let low = s.trim().to_ascii_lowercase();
+                !low.is_empty() && low != "0" && low != "false" && low != "no"
+            }
+            _ => false,
+        };
+        game_state.insert("downloaded".into(), Value::Bool(dl_bool));
     }
     if let Some(ver) = payload.get("installed_version") {
         game_state.insert("version".into(), ver.clone());
     }
-    if let Some(loc) = payload.get("location") {
-        game_state.insert("location".into(), loc.clone());
+    if let Some(loc) = validated_location {
+        game_state.insert("location".into(), Value::String(loc));
     }
 
     let val = Value::Object(game_state);
@@ -484,20 +565,15 @@ fn rust_remove_game(
 
     let found_key = find_installed_game_key(&cfg.installed_games, title, game_id);
 
-    let mut game_location = String::new();
-    if let Some(ref fk) = found_key {
-        if let Some(loc) = cfg
-            .installed_games
-            .get(fk)
-            .and_then(|v| v.get("location"))
-            .and_then(|v| v.as_str())
-        {
-            game_location = loc.to_string();
-        }
-        cfg.installed_games.remove(fk);
-        cfg.save_installed_games();
-    }
+    let game_location = found_key
+        .as_ref()
+        .and_then(|fk| cfg.installed_games.get(fk))
+        .and_then(|v| v.get("location"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
+    let mut validated_delete_target: Option<PathBuf> = None;
     if delete_folder && !game_location.is_empty() {
         let protected: Vec<String> = vec![
             "".into(),
@@ -521,10 +597,30 @@ fn rust_remove_game(
         };
 
         if let Some(target) = target_to_delete {
-            let norm_target = target.to_string_lossy().trim_end_matches('\\').to_lowercase();
-            if !protected.contains(&norm_target) && target.is_dir() {
-                let _ = std::fs::remove_dir_all(&target);
+            let target_str = target.to_string_lossy().to_string();
+            let canon = security::validate_game_location(
+                &target_str,
+                &cfg,
+                Some(&state.approved_paths),
+            )?;
+            let norm_target = canon
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_lowercase();
+            if !protected.contains(&norm_target) {
+                validated_delete_target = Some(canon);
             }
+        }
+    }
+
+    if let Some(ref fk) = found_key {
+        cfg.installed_games.remove(fk);
+        cfg.save_installed_games();
+    }
+
+    if let Some(target) = validated_delete_target {
+        if target.is_dir() {
+            let _ = std::fs::remove_dir_all(&target);
         }
     }
 
@@ -625,10 +721,21 @@ fn rust_extract_archive(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let (extractor_inst, extract_dir, password, cg_password, delete_after, is_fix) = {
+    let registered_dests = state.downloader.get_registered_dest_files();
+
+    let (extractor_inst, validated_archive, extract_dir, password, cg_password, delete_after, is_fix) = {
         let mut cfg = state.config.lock().unwrap();
         cfg.bind_app(&app);
         cfg.reload_if_changed();
+
+        let validated_archive = security::validate_archive_path(
+            &archive_path,
+            &cfg,
+            &registered_dests,
+            Some(&state.approved_paths),
+        )?
+        .to_string_lossy()
+        .to_string();
 
         let ext = extractor::Extractor::from_config(&cfg);
         let password = payload
@@ -662,12 +769,12 @@ fn rust_extract_archive(
                     .unwrap_or(true)
             });
 
-        let archive_file_name = Path::new(&archive_path)
+        let archive_file_name = Path::new(&validated_archive)
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let is_fix = archive_file_name.contains("fix")
-            || archive_path.to_lowercase().contains("_fix.");
+            || validated_archive.to_lowercase().contains("_fix.");
 
         let mut existing_location: Option<String> = None;
         if !title.is_empty() {
@@ -695,7 +802,12 @@ fn rust_extract_archive(
         };
 
         let resolved_dir = if let Some(custom) = custom_extract_dir {
-            PathBuf::from(custom)
+            security::validate_extract_dir(
+                &custom,
+                &cfg,
+                Some(&state.approved_paths),
+                existing_location.as_deref(),
+            )?
         } else if is_fix {
             if let Some(ref loc) = existing_location {
                 let lp = PathBuf::from(loc);
@@ -725,8 +837,24 @@ fn rust_extract_archive(
             default_base
         };
 
-        (ext, resolved_dir, password, cg_password, delete_after, is_fix)
+        let validated_extract_dir = security::validate_extract_dir(
+            &resolved_dir.to_string_lossy(),
+            &cfg,
+            Some(&state.approved_paths),
+            existing_location.as_deref(),
+        )?;
+
+        (
+            ext,
+            validated_archive,
+            validated_extract_dir,
+            password,
+            cg_password,
+            delete_after,
+            is_fix,
+        )
     };
+    let archive_path = validated_archive;
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
@@ -1101,10 +1229,30 @@ async fn rust_add_steam_shortcut(
         .trim()
         .to_string();
 
-    let (mgr, account_id, resolved_appid, artwork_dir) = {
+    let (mgr, validated_exe, account_id, resolved_appid, artwork_dir) = {
         let mut cfg = state.config.lock().unwrap();
         cfg.bind_app(&app);
         cfg.reload_if_changed();
+
+        let matched_location = find_installed_game_key(&cfg.installed_games, &name, "")
+            .and_then(|fk| {
+                cfg.installed_games
+                    .get(&fk)
+                    .and_then(|v| v.get("location"))
+                    .and_then(|l| l.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+
+        let validated_exe = security::validate_game_exe(
+            &exe_path,
+            &matched_location,
+            &cfg,
+            Some(&state.approved_paths),
+        )?
+        .to_string_lossy()
+        .to_string();
+
         let mgr = steam::SteamManager::from_config(&cfg);
         let account_id = payload
             .get("account_id")
@@ -1137,8 +1285,9 @@ async fn rust_add_steam_shortcut(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| resolve_steam_appid_for_title(&cfg.installed_games, &db.games, &name));
 
-        (mgr, account_id, resolved_appid, steam::default_artwork_dir())
+        (mgr, validated_exe, account_id, resolved_appid, steam::default_artwork_dir())
     };
+    let exe_path = validated_exe;
 
     let req = steam::AddShortcutRequest {
         name: name.clone(),
@@ -1478,27 +1627,56 @@ fn rust_add_download(
     state: State<'_, AppState>,
     payload: Map<String, Value>,
 ) -> Result<Value, String> {
-    let url = payload
+    let raw_url = payload
         .get("url")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing URL".to_string())?
-        .to_string();
+        .ok_or_else(|| "Missing URL".to_string())?;
+    let url = security::validate_download_url(raw_url)?;
     let filename = payload
         .get("filename")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let meta = payload
+    let raw_meta = payload
         .get("meta")
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    let mut meta = security::sanitize_download_meta(&raw_meta);
 
     let (download_dir, concurrency) = {
         let mut cfg = state.config.lock().unwrap();
         cfg.bind_app(&app);
         cfg.reload_if_changed();
+
+        if let Some(ed_val) = meta.get("extract_dir").cloned() {
+            let custom_ed = ed_val.as_str().unwrap_or("").trim();
+            if custom_ed.is_empty() {
+                meta.remove("extract_dir");
+            } else {
+                let title = meta.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let existing_loc = if !title.is_empty() {
+                    find_installed_game_key(&cfg.installed_games, title, "").and_then(|fk| {
+                        cfg.installed_games
+                            .get(&fk)
+                            .and_then(|v| v.get("location"))
+                            .and_then(|l| l.as_str())
+                            .map(str::to_string)
+                    })
+                } else {
+                    None
+                };
+                let canon_ed = security::validate_extract_dir(
+                    custom_ed,
+                    &cfg,
+                    Some(&state.approved_paths),
+                    existing_loc.as_deref(),
+                )?;
+                meta.insert("extract_dir".into(), json!(canon_ed.to_string_lossy()));
+            }
+        }
+
         let dir = downloader::DownloadManager::resolve_download_dir(&cfg);
         let conc = cfg
             .settings
@@ -1547,7 +1725,11 @@ fn rust_retry_download(
     state: State<'_, AppState>,
     job_id: String,
     url: Option<String>,
-) -> Value {
+) -> Result<Value, String> {
+    let validated_url = match url {
+        Some(ref u) if !u.trim().is_empty() => Some(security::validate_download_url(u)?),
+        _ => None,
+    };
     let concurrency = {
         let cfg = state.config.lock().unwrap();
         cfg.settings
@@ -1557,8 +1739,8 @@ fn rust_retry_download(
     };
     let ok = state
         .downloader
-        .retry_job(&app, concurrency, job_id.trim(), url);
-    json!({ "success": ok })
+        .retry_job(&app, concurrency, job_id.trim(), validated_url);
+    Ok(json!({ "success": ok }))
 }
 
 #[tauri::command]
@@ -1588,10 +1770,22 @@ fn rust_switch_download_source(
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect()
         });
+    if let Some(ref urls) = part_urls {
+        for pu in urls {
+            if !pu.trim().is_empty() {
+                security::validate_download_url(pu)?;
+            }
+        }
+    }
     let fix_url = payload
         .get("fix_url")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    if let Some(ref fx) = fix_url {
+        if !fx.trim().is_empty() {
+            security::validate_download_url(fx)?;
+        }
+    }
     let switch_all_parts = payload
         .get("switch_all_parts")
         .and_then(|v| v.as_bool())
@@ -1737,6 +1931,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_version,
+            get_backend_token,
+            backend_api_request,
             is_source_mode,
             is_portable,
             get_initial_logs,

@@ -902,6 +902,9 @@ impl SteamManager {
     }
 
     pub async fn add_non_steam_game(&self, req: AddShortcutRequest, artwork_dir: &Path) -> Value {
+        if crate::security::has_raw_unc_or_device_prefix(&req.exe_path) {
+            return json!({ "success": false, "error": "Invalid or unsupported executable path prefix" });
+        }
         let Some(path) = self.shortcuts_path(req.account_id.as_deref()).await else {
             return json!({ "success": false, "error": "Steam userdata directory not found" });
         };

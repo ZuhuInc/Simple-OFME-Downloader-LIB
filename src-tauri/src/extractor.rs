@@ -1,4 +1,5 @@
 use crate::config::ConfigManager;
+use crate::security;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -208,7 +209,19 @@ impl Extractor {
                     success = true;
                     error_msg.clear();
                 }
-                Err(e) => {
+                Err(ZipExtractError::Unsafe(msg)) => {
+                    println!(
+                        "[Rust Backend] [Extractor] Refusing unsafe zip archive {}: {}",
+                        archive_name, msg
+                    );
+                    progress_cb(json!({
+                        "status": "error",
+                        "error": msg,
+                        "file": archive_name
+                    }));
+                    return ExtractResult::err(&opts.extract_dir, msg);
+                }
+                Err(ZipExtractError::Other(e)) => {
                     error_msg = format!("Zip extraction error: {}", e);
                 }
             }
@@ -1207,16 +1220,90 @@ fn build_password_candidates(primary: &str, cg: &str) -> Vec<String> {
     out
 }
 
+enum ZipExtractError {
+    Unsafe(String),
+    Other(String),
+}
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 fn extract_zip_native(
     archive_path: &Path,
     extract_dir: &Path,
     passwords: &[String],
-) -> Result<(), String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+) -> Result<(), ZipExtractError> {
+    let dest_root = security::canonicalize_path(&extract_dir.to_string_lossy())
+        .map_err(ZipExtractError::Unsafe)?;
+    let dest_root_str = dest_root.to_string_lossy().to_string();
+
+    let file = File::open(archive_path).map_err(|e| ZipExtractError::Other(e.to_string()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| ZipExtractError::Other(e.to_string()))?;
+
+    let total = archive.len();
+
+    // Security pre-scan: validate EVERY entry before creating or writing any file.
+    for i in 0..total {
+        let raw_entry = archive
+            .by_index_raw(i)
+            .map_err(|e| ZipExtractError::Other(e.to_string()))?;
+        let member_name = raw_entry
+            .name()
+            .map_err(|e| ZipExtractError::Unsafe(format!("Invalid zip entry name: {}", e)))?
+            .into_owned();
+
+        if raw_entry.is_symlink()
+            || raw_entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Refusing symlink zip entry: {}",
+                member_name
+            )));
+        }
+
+        let clean_rel = member_name.replace('\\', "/");
+        if clean_rel.starts_with('/') || is_windows_drive_prefix(&clean_rel) {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Refusing absolute zip entry: {}",
+                member_name
+            )));
+        }
+        if clean_rel.split('/').any(|p| p == "..") {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Refusing path traversal zip entry: {}",
+                member_name
+            )));
+        }
+
+        let Some(rel) = raw_entry.enclosed_name() else {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Refusing unsafe zip entry: {}",
+                member_name
+            )));
+        };
+
+        let out_path = dest_root.join(&rel);
+        let out_str = out_path.to_string_lossy().to_string();
+        if security::has_symlink_or_reparse(&out_str) {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Refusing symlinked target path for zip entry: {}",
+                member_name
+            )));
+        }
+        if !security::is_within_root(&out_str, &dest_root_str, false) {
+            return Err(ZipExtractError::Unsafe(format!(
+                "Zip entry escapes target directory: {}",
+                member_name
+            )));
+        }
+    }
 
     let mut chosen_password: Option<String> = None;
-    let total = archive.len();
 
     for i in 0..total {
         let mut success_this_entry = false;
@@ -1244,17 +1331,26 @@ fn extract_zip_native(
             match open_res {
                 Ok(mut entry) => {
                     let Some(rel) = entry.enclosed_name() else {
-                        return Err("Unsafe archive path".to_string());
+                        return Err(ZipExtractError::Unsafe("Unsafe archive path".to_string()));
                     };
-                    let out_path = extract_dir.join(rel);
+                    let out_path = dest_root.join(rel);
+                    if !security::is_within_root(&out_path.to_string_lossy(), &dest_root_str, false) {
+                        return Err(ZipExtractError::Unsafe(
+                            "Zip entry escapes target directory".to_string(),
+                        ));
+                    }
                     if entry.is_dir() {
-                        fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                        fs::create_dir_all(&out_path)
+                            .map_err(|e| ZipExtractError::Other(e.to_string()))?;
                     } else {
                         if let Some(parent) = out_path.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            fs::create_dir_all(parent)
+                                .map_err(|e| ZipExtractError::Other(e.to_string()))?;
                         }
-                        let mut outfile = File::create(&out_path).map_err(|e| e.to_string())?;
-                        io::copy(&mut entry, &mut outfile).map_err(|e| e.to_string())?;
+                        let mut outfile = File::create(&out_path)
+                            .map_err(|e| ZipExtractError::Other(e.to_string()))?;
+                        io::copy(&mut entry, &mut outfile)
+                            .map_err(|e| ZipExtractError::Other(e.to_string()))?;
                     }
                     if maybe_pwd.is_some() && chosen_password.is_none() {
                         chosen_password = maybe_pwd;
@@ -1269,11 +1365,11 @@ fn extract_zip_native(
         }
 
         if !success_this_entry {
-            return Err(if last_err.is_empty() {
+            return Err(ZipExtractError::Other(if last_err.is_empty() {
                 "Failed to decrypt or unpack zip entry".to_string()
             } else {
                 last_err
-            });
+            }));
         }
     }
 
@@ -1662,5 +1758,72 @@ mod tests {
         assert!(after.contains("player_name=Custom"));
 
         let _ = fs::remove_dir_all(&az_root);
+    }
+
+    #[test]
+    fn test_unsafe_zip_traversal_rejected_without_extraction() {
+        let dir = make_temp_dir("ziptrav");
+        let zip_path = dir.join("evil_traversal.zip");
+        let out_dir = dir.join("out");
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("ok.txt", opts).unwrap();
+            zw.write_all(b"harmless").unwrap();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let ext = Extractor::new(None, None);
+        let res = ext.extract_archive(
+            ExtractOptions {
+                archive_path: zip_path,
+                extract_dir: out_dir.clone(),
+                delete_after: false,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!(!res.success);
+        assert!(res.error.unwrap_or_default().to_lowercase().contains("traversal"));
+        assert!(!out_dir.join("ok.txt").exists(), "valid sibling must not be extracted before pre-scan passes");
+        assert!(!dir.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unsafe_zip_symlink_rejected_without_extraction() {
+        let dir = make_temp_dir("zipsym");
+        let zip_path = dir.join("evil_symlink.zip");
+        let out_dir = dir.join("out");
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let ok_opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("ok.txt", ok_opts).unwrap();
+            zw.write_all(b"harmless").unwrap();
+            zw.add_symlink("link", r"C:\Windows\System32", ok_opts)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let ext = Extractor::new(None, None);
+        let res = ext.extract_archive(
+            ExtractOptions {
+                archive_path: zip_path,
+                extract_dir: out_dir.clone(),
+                delete_after: false,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!(!res.success);
+        assert!(res.error.unwrap_or_default().to_lowercase().contains("symlink"));
+        assert!(!out_dir.join("ok.txt").exists(), "valid sibling must not be extracted when symlink present");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

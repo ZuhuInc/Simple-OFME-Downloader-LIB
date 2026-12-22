@@ -1,3 +1,4 @@
+use crate::security;
 use reqwest::header::SET_COOKIE;
 use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
@@ -466,6 +467,22 @@ impl GoFileResolver {
 }
 
 pub async fn resolve_url<F>(
+    raw_url: &str,
+    custom_gofile_token: Option<&str>,
+    game_name: Option<&str>,
+    log_cb: F,
+) -> Result<ResolvedLink, String>
+where
+    F: FnMut(&str),
+{
+    let validated_input = security::validate_download_url(raw_url)?;
+    let resolved =
+        resolve_url_inner(&validated_input, custom_gofile_token, game_name, log_cb).await?;
+    security::validate_download_url(&resolved.direct_url)?;
+    Ok(resolved)
+}
+
+async fn resolve_url_inner<F>(
     raw_url: &str,
     custom_gofile_token: Option<&str>,
     _game_name: Option<&str>,
@@ -1244,5 +1261,16 @@ mod tests {
         let (fname, hx) = extract_buzzheavier_meta(html);
         assert_eq!(fname.as_deref(), Some("Megabonk-SteamRIP.com.rar"));
         assert_eq!(hx.as_deref(), Some("/jacb00xgmt7c/download"));
+    }
+
+    #[test]
+    fn test_resolve_url_blocks_loopback_ssrf() {
+        let res = tauri::async_runtime::block_on(resolve_url(
+            "http://127.0.0.1:5004/api/status",
+            None,
+            None,
+            |_| {},
+        ));
+        assert!(res.is_err());
     }
 }
