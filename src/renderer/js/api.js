@@ -13,14 +13,24 @@ class ApiClient {
         this.initSocket();
     }
 
-    initSocket() {
+    async initSocket() {
         if (typeof io === 'undefined') {
             console.warn('[API] Socket.IO library not loaded in window');
             return;
         }
 
+        let token = '';
+        try {
+            if (window.api && typeof window.api.getBackendToken === 'function') {
+                token = (await window.api.getBackendToken()) || '';
+            }
+        } catch (err) {
+            console.warn('[API] Could not retrieve backend Socket.IO token:', err);
+        }
+
         this.socket = io(API_BASE, {
-            transports: ['websocket', 'polling'],
+            auth: { token },
+            transports: ['websocket'],
             reconnectionAttempts: 10,
             reconnectionDelay: 1000
         });
@@ -73,6 +83,23 @@ class ApiClient {
     }
 
     async request(endpoint, options = {}) {
+        if (window.api && typeof window.api.apiRequest === 'function') {
+            try {
+                const ipcRes = await window.api.apiRequest({
+                    endpoint,
+                    method: options.method || 'GET',
+                    body: options.body ?? null
+                });
+                if (!ipcRes || !ipcRes.ok) {
+                    throw new Error(ipcRes?.error || `HTTP ${ipcRes?.status || 500}`);
+                }
+                return ipcRes.data;
+            } catch (err) {
+                console.error(`[API] IPC request failed for ${endpoint}:`, err);
+                throw err;
+            }
+        }
+
         const url = `${API_BASE}${endpoint}`;
         const config = {
             headers: {

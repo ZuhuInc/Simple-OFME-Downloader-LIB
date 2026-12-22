@@ -417,39 +417,57 @@ Fix:
         self.assertEqual(res.status_code, 404)
         self.assertFalse(res.get_json()["success"])
 
-        # 2. Steam URL launch
-        with unittest.mock.patch('os.startfile', create=True) as mock_startfile:
-            res_steam = client.post('/api/games/launch', json={
-                "title": "PEAK",
-                "steam_url": "steam://rungameid/123456"
+        # 2. Untrusted request-supplied steam_url / exe_path MUST NOT launch
+        dummy_exe = os.path.join(self.temp_dir, "Game.exe")
+        with open(dummy_exe, "w") as f:
+            f.write("dummy")
+
+        with unittest.mock.patch('os.startfile', create=True) as mock_startfile, \
+             unittest.mock.patch('subprocess.Popen') as mock_popen:
+            res_untrusted = client.post('/api/games/launch', json={
+                "title": "TestGame",
+                "steam_url": "steam://rungameid/123456",
+                "exe_path": dummy_exe
             })
+            self.assertEqual(res_untrusted.status_code, 404)
+            mock_startfile.assert_not_called()
+            mock_popen.assert_not_called()
+
+        # 3. Server-side Steam URL launch (registered in config.data)
+        cfg.data["PEAK"] = {"steam_url": "steam://rungameid/123456"}
+        cfg.save()
+        with unittest.mock.patch('os.startfile', create=True) as mock_startfile:
+            res_steam = client.post('/api/games/launch', json={"title": "PEAK"})
             self.assertEqual(res_steam.status_code, 200)
             self.assertTrue(res_steam.get_json()["success"])
             self.assertEqual(res_steam.get_json()["method"], "steam")
             mock_startfile.assert_called_with("steam://rungameid/123456")
 
-        # 3. Direct executable launch with subprocess.Popen mock
-        dummy_exe = os.path.join(self.temp_dir, "Game.exe")
-        with open(dummy_exe, "w") as f:
+        # 4. Direct executable launch resolved strictly from server-side config.data
+        games_root = os.path.join(self.temp_dir, "GamesLib")
+        game_dir = os.path.join(games_root, "TestGame")
+        os.makedirs(game_dir, exist_ok=True)
+        real_exe = os.path.join(game_dir, "Game.exe")
+        with open(real_exe, "w") as f:
             f.write("dummy")
+        cfg.set("extract_path", games_root)
+        cfg.data["TESTGAME"] = {"downloaded": True, "location": game_dir, "exe_path": real_exe}
+        cfg.save()
 
         with unittest.mock.patch('subprocess.Popen') as mock_popen:
             mock_proc = unittest.mock.MagicMock()
             mock_proc.pid = 9999
             mock_popen.return_value = mock_proc
 
-            res_exe = client.post('/api/games/launch', json={
-                "title": "TestGame",
-                "exe_path": dummy_exe
-            })
+            res_exe = client.post('/api/games/launch', json={"title": "TestGame"})
             self.assertEqual(res_exe.status_code, 200)
             data = res_exe.get_json()
             self.assertTrue(data["success"])
             self.assertEqual(data["method"], "executable")
             self.assertEqual(data["pid"], 9999)
             mock_popen.assert_called_once()
-            self.assertEqual(mock_popen.call_args[0][0], [dummy_exe])
-            self.assertEqual(mock_popen.call_args[1]["cwd"], self.temp_dir)
+            self.assertEqual(os.path.normpath(mock_popen.call_args[0][0][0]), os.path.normpath(os.path.realpath(real_exe)))
+            self.assertEqual(os.path.normpath(mock_popen.call_args[1]["cwd"]), os.path.normpath(os.path.realpath(game_dir)))
 
     def test_multipart_downloader_logic(self):
         downloader = Downloader(download_path=self.temp_dir)
@@ -1445,6 +1463,247 @@ Fix:
             os.path.normpath(RunnersManager.find_builder_executable(nx_test_dir, triforce_runner)),
             os.path.normpath(triforce_setup)
         )
+
+    def test_security_hardening_and_poc_protections(self):
+        """Regression tests reproducing reported PoCs, SSTI, SSRF, and auth/CORS enforcement."""
+        import zipfile
+        from flask import Flask, jsonify, request
+        from flask_socketio import SocketIO
+        from backend.cloud_sync import CloudSyncManager
+        from backend.controllers.cloud_controller import create_cloud_blueprint
+        from backend.controllers.downloads_controller import create_downloads_blueprint
+        from backend.controllers.games_controller import create_games_blueprint
+        from backend.controllers.settings_controller import create_settings_blueprint
+        from backend.controllers.steam_controller import create_steam_blueprint
+        from backend.version_checker import VersionChecker
+        from backend.security import (
+            ALLOWED_SOCKET_ORIGINS,
+            ApprovedPathRegistry,
+            OAuthNonceStore,
+            register_security_middleware,
+        )
+
+        lib_root = os.path.join(self.temp_dir, "AllowedLib")
+        dl_root = os.path.join(self.temp_dir, "AllowedDownloads")
+        victim_dir = os.path.join(self.temp_dir, "VictimDir")
+        os.makedirs(lib_root, exist_ok=True)
+        os.makedirs(dl_root, exist_ok=True)
+        os.makedirs(victim_dir, exist_ok=True)
+
+        victim_file = os.path.join(victim_dir, "victim.txt")
+        with open(victim_file, "w", encoding="utf-8") as f:
+            f.write("ORIGINAL")
+
+        cfg = Config(data_folder=self.temp_dir)
+        cfg.set("extract_path", lib_root)
+        cfg.set("default_download_path", lib_root)
+        cfg.set("download_path", dl_root)
+
+        approved_paths = ApprovedPathRegistry()
+        oauth_nonces = OAuthNonceStore()
+        api_token = "test_secret_token_256bit_hex_value"
+        auth_headers = {"Authorization": f"Bearer {api_token}"}
+
+        db = DatabaseManager(cache_dir=self.temp_dir, default_url="", config=cfg)
+        ext = Extractor()
+        dl = Downloader(download_path=dl_root, config=cfg, extractor=ext, approved_paths=approved_paths)
+        vc = VersionChecker(enable_notifications=False)
+        sm = SteamManager()
+        sm.steam_path = os.path.join(self.temp_dir, "NoSteam")
+        cs = CloudSyncManager(data_folder=self.temp_dir, config=cfg)
+
+        app = Flask(__name__)
+        sio = SocketIO(app, cors_allowed_origins=ALLOWED_SOCKET_ORIGINS, async_mode="threading")
+        register_security_middleware(app, sio, api_token, oauth_nonces)
+
+        @app.route("/api/security/approve-path", methods=["POST"])
+        def _approve_path():
+            payload = request.get_json(silent=True) or {}
+            ok, res = approved_paths.add(str(payload.get("path") or ""), kind=str(payload.get("kind") or "dir"))
+            return (jsonify({"success": True, "path": res}), 200) if ok else (jsonify({"success": False, "error": res}), 400)
+
+        app.register_blueprint(create_games_blueprint(db, cfg, cloud_sync=cs, approved_paths=approved_paths))
+        app.register_blueprint(create_downloads_blueprint(dl, ext, cfg, sio, approved_paths=approved_paths))
+        app.register_blueprint(create_steam_blueprint(sm, cfg, db, approved_paths=approved_paths))
+        app.register_blueprint(create_settings_blueprint(cfg, ext, sm, db, dl, vc))
+        app.register_blueprint(create_cloud_blueprint(cs, cfg, db, oauth_nonces=oauth_nonces))
+
+        client = app.test_client()
+
+        # 1. Unauthenticated access must fail with 401
+        for method, path, body in [
+            ("GET", "/api/status", None),
+            ("GET", "/api/settings", None),
+            ("POST", "/api/downloads/add", {"url": "https://example.com/a.zip"}),
+            ("POST", "/api/games/launch", {"title": "Anything"}),
+            ("POST", "/api/games/remove", {"title": "Anything", "delete_folder": True}),
+        ]:
+            resp = client.open(path, method=method, json=body)
+            self.assertEqual(resp.status_code, 401, f"Expected 401 for {method} {path}")
+            self.assertNotEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+
+        # 2. Cross-origin and opaque-origin attacks must fail with 403 and no wildcard CORS
+        for bad_origin in ("https://evil.example.com", "null"):
+            r_evil = client.post(
+                "/api/downloads/add",
+                json={"url": "https://example.com/a.zip"},
+                headers={**auth_headers, "Origin": bad_origin},
+            )
+            self.assertEqual(r_evil.status_code, 403)
+            self.assertIsNone(r_evil.headers.get("Access-Control-Allow-Origin"))
+
+            r_preflight = client.options("/api/downloads/add", headers={"Origin": bad_origin})
+            self.assertEqual(r_preflight.status_code, 403)
+            self.assertIsNone(r_preflight.headers.get("Access-Control-Allow-Origin"))
+
+        # 3. Host header DNS-rebinding attack must fail with 403
+        r_host = client.get("/api/status", headers={**auth_headers, "Host": "evil.example.com:5004"})
+        self.assertEqual(r_host.status_code, 403)
+
+        # 4. PoC 1: SSRF download URL (127.0.0.1) & arbitrary extract_dir must be rejected
+        r_ssrf = client.post(
+            "/api/downloads/add",
+            json={"url": "http://127.0.0.1:18999/payload.zip", "filename": "payload.zip", "meta": {"title": "PocGame"}},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_ssrf.status_code, 400)
+
+        r_bad_dir = client.post(
+            "/api/downloads/add",
+            json={
+                "url": "https://example.com/payload.zip",
+                "filename": "payload.zip",
+                "meta": {"type": "fix", "title": "PocGame", "extract_dir": victim_dir, "auto_delete_archive": False},
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(r_bad_dir.status_code, 400)
+
+        # Also test direct /api/extract with untrusted archive_path and extract_dir
+        outside_zip = os.path.join(victim_dir, "payload.zip")
+        with zipfile.ZipFile(outside_zip, "w") as zf:
+            zf.writestr("victim.txt", "PWNED")
+        r_ext_arc = client.post(
+            "/api/extract",
+            json={"archive_path": outside_zip, "title": "PocGame", "extract_dir": lib_root},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_ext_arc.status_code, 400)
+
+        dl_zip = os.path.join(dl_root, "payload.zip")
+        with zipfile.ZipFile(dl_zip, "w") as zf:
+            zf.writestr("victim.txt", "PWNED")
+        r_ext_dir = client.post(
+            "/api/extract",
+            json={"archive_path": dl_zip, "title": "PocGame", "extract_dir": victim_dir},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_ext_dir.status_code, 400)
+
+        with open(victim_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ORIGINAL")
+
+        with open(dl_zip, "rb") as dl_zf:
+            dl_zip_bytes = dl_zf.read()
+        fake_resp = unittest.mock.MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {"content-type": "application/zip", "content-length": str(len(dl_zip_bytes))}
+        fake_resp.iter_content.return_value = [dl_zip_bytes]
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+
+        job_id = dl.add_job("https://example.com/payload.zip", "payload2.zip", {"title": "PocGame", "extract_dir": victim_dir, "auto_extract": True})
+        job = dl.jobs[job_id]
+        with unittest.mock.patch("backend.resolver.LinkResolver.resolve_url", return_value=(None, None, None)), \
+             unittest.mock.patch("src.backend.resolver.LinkResolver.resolve_url", return_value=(None, None, None)), \
+             unittest.mock.patch("requests.get", return_value=fake_resp):
+            dl._download_worker(job)
+        self.assertIn("blocked", (job.error_msg or "").lower())
+        with open(victim_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ORIGINAL")
+
+        # 5. Zip Slip / symlink safety inside Extractor._safe_extract_zip
+        slip_zip = os.path.join(dl_root, "slip.zip")
+        with zipfile.ZipFile(slip_zip, "w") as zf:
+            zf.writestr("../escape.txt", "BAD")
+        res_slip = ext.extract_archive(slip_zip, os.path.join(lib_root, "SlipTest"), delete_after=False)
+        self.assertFalse(res_slip["success"])
+        self.assertFalse(os.path.exists(os.path.join(lib_root, "escape.txt")))
+
+        # 6. PoC 2: Raw exe_path in /api/games/launch must never execute
+        arbitrary_exe = os.path.join(victim_dir, "evil.exe")
+        with open(arbitrary_exe, "wb") as f:
+            f.write(b"MZ")
+        with unittest.mock.patch("subprocess.Popen") as mock_popen:
+            r_launch = client.post(
+                "/api/games/launch",
+                json={"title": "Anything", "exe_path": arbitrary_exe},
+                headers=auth_headers,
+            )
+            self.assertEqual(r_launch.status_code, 404)
+            mock_popen.assert_not_called()
+
+        # 7. PoC 3: Arbitrary location in mark-status and recursive delete in remove must be blocked
+        r_mark_bad = client.post(
+            "/api/games/mark-status",
+            json={"id": "victim_poc", "title": "VictimPoc", "downloaded": True, "location": victim_dir},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_mark_bad.status_code, 400)
+
+        # Even if poisoned directly in config.data, remove(delete_folder=True) refuses outside delete
+        cfg.data["POISONED"] = {"downloaded": True, "location": victim_dir}
+        r_rem_bad = client.post(
+            "/api/games/remove",
+            json={"id": "poisoned", "title": "POISONED", "delete_folder": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_rem_bad.status_code, 400)
+        self.assertTrue(os.path.isdir(victim_dir))
+        self.assertTrue(os.path.isfile(victim_file))
+
+        # 8. Legitimate native-dialog approved custom path works, while dangerous paths cannot be approved
+        custom_dir = os.path.join(self.temp_dir, "SecondDriveGames")
+        os.makedirs(custom_dir, exist_ok=True)
+        r_app_good = client.post("/api/security/approve-path", json={"path": custom_dir, "kind": "dir"}, headers=auth_headers)
+        self.assertEqual(r_app_good.status_code, 200)
+        r_app_sys = client.post("/api/security/approve-path", json={"path": r"C:\Windows", "kind": "dir"}, headers=auth_headers)
+        self.assertEqual(r_app_sys.status_code, 400)
+
+        r_add_ok = client.post(
+            "/api/downloads/add",
+            json={"url": "https://example.com/legit.zip", "filename": "legit.zip", "meta": {"title": "LegitGame", "extract_dir": custom_dir}},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_add_ok.status_code, 200)
+
+        # 9. SSTI & OAuth nonce protections in cloud_controller
+        r_ssti = client.get("/api/cloud/oauth_callback?error={{7*7}}")
+        self.assertEqual(r_ssti.status_code, 400)
+        body_text = r_ssti.get_data(as_text=True)
+        self.assertIn("{{7*7}}", body_text)
+        self.assertNotIn("49", body_text)
+
+        r_login_no_nonce = client.get("/api/cloud/login")
+        self.assertEqual(r_login_no_nonce.status_code, 403)
+        r_save_no_nonce = client.post("/api/cloud/save-token", json={"access_token": "tok"})
+        self.assertEqual(r_save_no_nonce.status_code, 403)
+
+        r_auth_url = client.get("/api/cloud/auth_url", headers=auth_headers)
+        self.assertEqual(r_auth_url.status_code, 200)
+        auth_url = r_auth_url.get_json()["auth_url"]
+        nonce = auth_url.split("nonce=")[-1]
+        r_login_ok = client.get(f"/api/cloud/login?nonce={nonce}")
+        self.assertEqual(r_login_ok.status_code, 200)
+
+        # 10. Socket.IO rejects unauthenticated connections and accepts valid token auth
+        sio_no_auth = sio.test_client(app)
+        self.assertFalse(sio_no_auth.is_connected())
+        sio_bad_auth = sio.test_client(app, auth={"token": "wrong_token"})
+        self.assertFalse(sio_bad_auth.is_connected())
+        sio_ok = sio.test_client(app, auth={"token": api_token})
+        self.assertTrue(sio_ok.is_connected())
+        sio_ok.disconnect()
 
 
 if __name__ == "__main__":

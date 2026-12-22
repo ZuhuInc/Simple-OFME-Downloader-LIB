@@ -3,12 +3,14 @@ Flask Controller Blueprint for Cloud Saves & Google Drive Sync
 Mounted at /api/cloud
 """
 
+import json
 import os
 import re
-from flask import Blueprint, request, jsonify, render_template_string
+from flask import Blueprint, Response, request, jsonify
+from markupsafe import escape
 
 
-def create_cloud_blueprint(cloud_sync, config, db_manager):
+def create_cloud_blueprint(cloud_sync, config, db_manager, oauth_nonces=None):
     bp = Blueprint('cloud', __name__, url_prefix='/api/cloud')
 
     @bp.route('/status', methods=['GET'])
@@ -103,8 +105,12 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
     @bp.route('/auth_url', methods=['GET'])
     def get_auth_url():
         needs_setup = not cloud_sync.has_gdrive_credentials()
-        # Serve local GIS popup directly on the authorized origin
-        login_url = "http://localhost:5004/api/cloud/login"
+        # Serve local GIS popup directly on the authorized origin with single-use nonce
+        if oauth_nonces is not None:
+            nonce = oauth_nonces.issue()
+            login_url = f"http://localhost:5004/api/cloud/login?nonce={nonce}"
+        else:
+            login_url = "http://localhost:5004/api/cloud/login"
         return jsonify({
             "success": True,
             "auth_url": login_url,
@@ -113,7 +119,12 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
 
     @bp.route('/login', methods=['GET'])
     def serve_login_popup():
+        nonce = (request.args.get("nonce") or "").strip()
+        if oauth_nonces is not None and not oauth_nonces.verify(nonce, consume=False):
+            return Response("Forbidden: invalid or expired OAuth session nonce", status=403, mimetype="text/plain")
         cid = (cloud_sync.settings.get("gdrive_client_id") or "63637058417-uqpmtfihh81ddo16rqng9gh5aue612be.apps.googleusercontent.com").strip()
+        cid_js = json.dumps(cid)
+        nonce_js = json.dumps(nonce)
         html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -202,7 +213,8 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
     </div>
 
     <script>
-        const CLIENT_ID = "{cid}";
+        const CLIENT_ID = {cid_js};
+        const OAUTH_NONCE = {nonce_js};
         const SCOPES = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
         let tokenClient = null;
 
@@ -230,10 +242,14 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
                     try {{
                         const res = await fetch('/api/cloud/save-token', {{
                             method: 'POST',
-                            headers: {{ 'Content-Type': 'application/json' }},
+                            headers: {{
+                                'Content-Type': 'application/json',
+                                'X-OAuth-Nonce': OAUTH_NONCE
+                            }},
                             body: JSON.stringify({{
                                 access_token: tokenResponse.access_token,
-                                expires_in: tokenResponse.expires_in
+                                expires_in: tokenResponse.expires_in,
+                                nonce: OAUTH_NONCE
                             }})
                         }});
                         const data = await res.json();
@@ -267,13 +283,17 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
     </script>
 </body>
 </html>"""
-        return render_template_string(html)
+        return Response(html, mimetype='text/html')
 
     @bp.route('/save-token', methods=['POST'])
     def save_direct_token():
         import requests as py_requests
         import time as py_time
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
+        if oauth_nonces is not None:
+            nonce = (request.headers.get("X-OAuth-Nonce") or data.get("nonce") or "").strip()
+            if not oauth_nonces.consume(nonce):
+                return jsonify({"success": False, "error": "Invalid or expired OAuth nonce"}), 403
         access_token = data.get("access_token")
         if not access_token:
             return jsonify({"success": False, "error": "access_token is required"}), 400
@@ -318,8 +338,14 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
     def oauth_callback():
         code = request.args.get('code')
         error = request.args.get('error')
+        state = (request.args.get('state') or '').strip()
+
+        if oauth_nonces is not None and state:
+            if not oauth_nonces.consume(state):
+                return Response("Forbidden: invalid OAuth state", status=403, mimetype="text/plain")
 
         if error:
+            safe_error = escape(error)
             html = f"""<!DOCTYPE html>
             <html><head><title>Authorization Denied</title><style>
                 body {{ background: #0a0a0d; color: #f0eee9; font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
@@ -327,17 +353,17 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
                 h2 {{ color: #e05252; margin-top: 0; }}
             </style></head><body><div class="card">
                 <h2>Authorization Cancelled</h2>
-                <p>Google authentication was cancelled: {error}</p>
+                <p>Google authentication was cancelled: {safe_error}</p>
                 <p>You can close this tab and return to Fanta OFME Downloader.</p>
             </div></body></html>"""
-            return render_template_string(html), 400
+            return Response(html, status=400, mimetype='text/html')
 
         if not code:
-            return "Missing authorization code", 400
+            return Response("Missing authorization code", status=400, mimetype="text/plain")
 
         res = cloud_sync.exchange_oauth_code(code)
         if res.get("success"):
-            email = res.get("email", "Google Account")
+            safe_email = escape(res.get("email", "Google Account"))
             html = f"""<!DOCTYPE html>
             <html><head><title>Google Drive Connected</title><style>
                 body {{ background: #0a0a0d; color: #f0eee9; font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
@@ -348,13 +374,13 @@ def create_cloud_blueprint(cloud_sync, config, db_manager):
             </style></head><body><div class="card">
                 <div class="badge">✓ Authorization Successful</div>
                 <h2>Google Drive Connected!</h2>
-                <p>Logged in as <strong>{email}</strong></p>
+                <p>Logged in as <strong>{safe_email}</strong></p>
                 <p>Your game saves will now automatically sync to your private <code>Fanta OFME Cloud Saves</code> folder.</p>
                 <p style="margin-top: 24px; font-size: 13px; color: #6e6b63;">You can close this browser window and return to Fanta OFME Downloader.</p>
             </div></body></html>"""
-            return render_template_string(html)
+            return Response(html, mimetype='text/html')
         else:
-            return f"OAuth token exchange failed: {res.get('error')}", 500
+            return Response(f"OAuth token exchange failed: {escape(str(res.get('error', '')))}", status=500, mimetype="text/plain")
 
     @bp.route('/disconnect', methods=['POST'])
     def disconnect():

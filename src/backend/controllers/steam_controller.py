@@ -5,9 +5,10 @@ reading/adding/deleting non-Steam shortcuts, and cloud save sync paths.
 """
 
 from flask import Blueprint, jsonify, request
+from ..security import validate_game_exe
 
 
-def create_steam_blueprint(steam_manager, config, db_manager=None):
+def create_steam_blueprint(steam_manager, config, db_manager=None, approved_paths=None):
     bp = Blueprint('steam', __name__, url_prefix='/api/steam')
 
     def _get_db_games():
@@ -113,6 +114,17 @@ def create_steam_blueprint(steam_manager, config, db_manager=None):
 
         if not name or not exe_path:
             return jsonify({"error": "Missing name or exe_path"}), 400
+
+        matched_location = ""
+        for k, v in getattr(config, 'data', {}).items():
+            if str(k).strip().lower() == str(name).strip().lower() and isinstance(v, dict):
+                matched_location = v.get("location") or ""
+                break
+
+        ok_exe, exe_res = validate_game_exe(str(exe_path), matched_location, config, approved_paths)
+        if not ok_exe:
+            return jsonify({"success": False, "error": exe_res}), 400
+        exe_path = exe_res
 
         # Resolve steam_appid from config or DB if not supplied in request
         if not steam_appid:
