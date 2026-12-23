@@ -33,6 +33,11 @@ ALLOWED_SOCKET_ORIGINS: List[str] = [
     "https://tauri.localhost",
     "tauri://localhost",
 ]
+if os.environ.get("FANTA_SOURCE_MODE") == "1":
+    ALLOWED_SOCKET_ORIGINS.extend([
+        "http://127.0.0.1:1430",
+        "http://localhost:1430",
+    ])
 
 OAUTH_PUBLIC_EXEMPT_PATHS: Set[str] = {
     "/api/cloud/login",

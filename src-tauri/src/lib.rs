@@ -1820,12 +1820,14 @@ fn close_all_download_windows(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn rust_open_download_window(
+async fn rust_open_download_window(
     app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<Value, String> {
-    state.downloader.open_download_window(&app, job_id.trim())
+    state
+        .downloader
+        .open_download_window(&app, job_id.trim(), false)
 }
 
 #[tauri::command]
@@ -1839,7 +1841,7 @@ fn close_app(app: AppHandle) {
 }
 
 #[tauri::command]
-fn show_achievement_overlay(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
+async fn show_achievement_overlay(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
     let overlay = match app.get_webview_window("overlay") {
         Some(win) => win,
         None => {

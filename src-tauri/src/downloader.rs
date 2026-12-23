@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::webview::{DownloadEvent, NewWindowResponse};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub fn sanitize_filename(filename: &str) -> String {
@@ -65,6 +65,50 @@ pub fn browser_window_label(job_id: &str) -> String {
         })
         .collect();
     format!("dl-browser-{}", clean)
+}
+
+pub fn can_pause_job(job: &DownloadJob) -> bool {
+    matches!(job.status.as_str(), "downloading" | "connecting" | "resolving")
+        && !job
+            .meta
+            .get("via_browser")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
+pub fn normalize_browser_download_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host == "bzzhr.to" || host.ends_with(".bzzhr.to") {
+            let path = parsed.path().trim_matches('/');
+            let file_id = path.strip_prefix("f/").unwrap_or(path).trim_matches('/');
+            if !file_id.is_empty() {
+                return format!("https://buzzheavier.com/{}", file_id);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_referer_gated_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    host == "buzzheavier.com"
+        || host.ends_with(".buzzheavier.com")
+        || host == "bzzhr.to"
+        || host.ends_with(".bzzhr.to")
+        || host == "megadb.net"
+        || host.ends_with(".megadb.net")
 }
 
 pub fn choose_browser_download_filename(
@@ -464,6 +508,8 @@ struct DownloadState {
     queue: Vec<String>,
     job_counter: u64,
     generation_counter: u64,
+    active_browser_window_job: Option<String>,
+    pending_browser_queue: Vec<String>,
 }
 
 impl Default for DownloadState {
@@ -473,6 +519,8 @@ impl Default for DownloadState {
             queue: Vec::new(),
             job_counter: 1,
             generation_counter: 1,
+            active_browser_window_job: None,
+            pending_browser_queue: Vec::new(),
         }
     }
 }
@@ -754,7 +802,7 @@ impl DownloadManager {
         let updated = {
             let mut st = self.inner.lock().unwrap();
             if let Some(job) = st.jobs.iter_mut().find(|j| j.id == job_id) {
-                if matches!(job.status.as_str(), "downloading" | "connecting" | "resolving") {
+                if can_pause_job(job) {
                     job.status = "paused".to_string();
                     job.control.paused.store(true, Ordering::Relaxed);
                     Some(job.to_json())
@@ -800,6 +848,7 @@ impl DownloadManager {
         let removed = {
             let mut st = self.inner.lock().unwrap();
             st.queue.retain(|q| q != job_id);
+            st.pending_browser_queue.retain(|q| q != job_id);
             if let Some(pos) = st.jobs.iter().position(|j| j.id == job_id) {
                 let mut job = st.jobs.remove(pos);
                 job.status = "cancelled".to_string();
@@ -816,6 +865,7 @@ impl DownloadManager {
             if let Some(win) = app.get_webview_window(&label) {
                 let _ = win.close();
             }
+            self.release_browser_slot(app, job_id);
             let part = format!("{}.part", dest_file);
             let _ = fs::remove_file(part);
             let crdl = format!("{}.crdownload", dest_file);
@@ -852,6 +902,7 @@ impl DownloadManager {
                 job.status = "queued".to_string();
                 job.error_msg.clear();
                 job.meta.remove("needs_browser");
+                job.meta.remove("via_browser");
                 job.control = Arc::new(JobControl::new());
                 job.generation = gen_next;
                 result_pair = Some((job.url.clone(), job.to_json()));
@@ -948,6 +999,7 @@ impl DownloadManager {
                     let gen_next = st.generation_counter;
                     let mut new_meta = st.jobs[pos].meta.clone();
                     new_meta.remove("needs_browser");
+                    new_meta.remove("via_browser");
                     new_meta.insert("host".into(), json!(new_host));
                     let mut fresh = DownloadJob::new(
                         sj.id.clone(),
@@ -1216,7 +1268,7 @@ impl DownloadManager {
         self.check_queue(&app, concurrency);
     }
 
-    async fn run_worker_inner(&self, app: &AppHandle, job_id: &str, gen: u64, control: &JobControl) {
+    async fn run_worker_inner(self: &Arc<Self>, app: &AppHandle, job_id: &str, gen: u64, control: &JobControl) {
         if self.is_superseded(job_id, gen, control) {
             return;
         }
@@ -1545,18 +1597,23 @@ impl DownloadManager {
                         || url_low.contains("bzzhr.to")
                         || url_low.contains("fileditch")
                         || url_low.contains("megadb"));
-                let msg = if is_cf_gated {
-                    "Host blocked direct download (Cloudflare/browser check). Click 'In-App Download' to complete via built-in browser.".to_string()
-                } else {
-                    format!("Server returned HTTP {}", status_code)
-                };
+                if is_cf_gated {
+                    backend::broadcast_log(
+                        app,
+                        &format!(
+                            "[Downloader] [{}] Direct download gated (HTTP {}); handing off to In-App Download browser...",
+                            job_id, status_code
+                        ),
+                        Some("warning"),
+                    );
+                    self.request_browser_download(app, job_id);
+                    return;
+                }
+                let msg = format!("Server returned HTTP {}", status_code);
                 backend::broadcast_log(app, &format!("[Downloader] [{}] ERROR: {}", job_id, msg), Some("danger"));
                 self.update_and_emit(app, job_id, gen, |j| {
                     j.status = "error".to_string();
                     j.error_msg = msg.clone();
-                    if is_cf_gated {
-                        j.meta.insert("needs_browser".into(), json!(true));
-                    }
                 });
                 return;
             }
@@ -1602,13 +1659,15 @@ impl DownloadManager {
 
             if content_type.starts_with("text/html") && (total_expected < 100_000 || content_length == 0) {
                 let _ = fs::remove_file(&active_part_path);
-                let msg = "Download link returned an HTML page (Cloudflare/browser check). Click 'In-App Download' to complete via built-in browser.".to_string();
-                backend::broadcast_log(app, &format!("[Downloader] [{}] ERROR: {}", job_id, msg), Some("danger"));
-                self.update_and_emit(app, job_id, gen, |j| {
-                    j.status = "error".to_string();
-                    j.error_msg = msg.clone();
-                    j.meta.insert("needs_browser".into(), json!(true));
-                });
+                backend::broadcast_log(
+                    app,
+                    &format!(
+                        "[Downloader] [{}] Direct download returned HTML page; handing off to In-App Download browser...",
+                        job_id
+                    ),
+                    Some("warning"),
+                );
+                self.request_browser_download(app, job_id);
                 return;
             }
 
@@ -1802,16 +1861,122 @@ impl DownloadManager {
         self.check_queue(app, concurrency);
     }
 
+    fn try_claim_browser_slot(&self, job_id: &str) -> bool {
+        let mut st = self.inner.lock().unwrap();
+        st.pending_browser_queue.retain(|id| id != job_id);
+        match st.active_browser_window_job.as_deref() {
+            None => {
+                st.active_browser_window_job = Some(job_id.to_string());
+                true
+            }
+            Some(active) if active == job_id => true,
+            Some(_) => {
+                st.pending_browser_queue.push(job_id.to_string());
+                false
+            }
+        }
+    }
+
+    fn take_next_pending_browser_job(&self, releasing_job_id: &str) -> Option<String> {
+        let mut st = self.inner.lock().unwrap();
+        if st.active_browser_window_job.as_deref() == Some(releasing_job_id) {
+            st.active_browser_window_job = None;
+        }
+        while !st.pending_browser_queue.is_empty() {
+            let next_id = st.pending_browser_queue.remove(0);
+            let still_valid = st
+                .jobs
+                .iter()
+                .any(|j| j.id == next_id && j.status != "cancelled" && !j.control.cancelled.load(Ordering::Relaxed));
+            if still_valid {
+                return Some(next_id);
+            }
+        }
+        None
+    }
+
+    fn release_browser_slot(self: &Arc<Self>, app: &AppHandle, job_id: &str) {
+        if let Some(next_id) = self.take_next_pending_browser_job(job_id) {
+            let mgr = Arc::clone(self);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                mgr.request_browser_download(&app_clone, &next_id);
+            });
+        }
+    }
+
+    pub fn request_browser_download(self: &Arc<Self>, app: &AppHandle, job_id: &str) {
+        if self.try_claim_browser_slot(job_id) {
+            if let Err(err) = self.open_download_window(app, job_id, true) {
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    if st.active_browser_window_job.as_deref() == Some(job_id) {
+                        st.active_browser_window_job = None;
+                    }
+                }
+                backend::broadcast_log(
+                    app,
+                    &format!("[Downloader] [{}] ERROR opening In-App Download window: {}", job_id, err),
+                    Some("danger"),
+                );
+                let emitted = {
+                    let mut st = self.inner.lock().unwrap();
+                    if let Some(j) = st.jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.status = "error".to_string();
+                        j.speed_bytes = 0;
+                        j.eta.clear();
+                        j.error_msg = err;
+                        j.meta.insert("needs_browser".into(), json!(true));
+                        Some(j.to_json())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(v) = emitted {
+                    Self::emit_progress(app, &v);
+                }
+                self.release_browser_slot(app, job_id);
+            }
+        } else {
+            let emitted = {
+                let mut st = self.inner.lock().unwrap();
+                if let Some(j) = st.jobs.iter_mut().find(|j| j.id == job_id) {
+                    j.status = "resolving".to_string();
+                    j.speed_bytes = 0;
+                    j.error_msg.clear();
+                    j.eta = "Waiting for In-App Browser slot...".to_string();
+                    j.meta.insert("needs_browser".into(), json!(true));
+                    Some(j.to_json())
+                } else {
+                    None
+                }
+            };
+            if let Some(v) = emitted {
+                Self::emit_progress(app, &v);
+            }
+            backend::broadcast_log(
+                app,
+                &format!(
+                    "[Downloader] [{}] Queued for In-App Download browser slot.",
+                    job_id
+                ),
+                Some("info"),
+            );
+        }
+    }
+
     pub fn open_download_window(
         self: &Arc<Self>,
         app: &AppHandle,
         job_id: &str,
+        start_hidden: bool,
     ) -> Result<Value, String> {
         let existing_job = self
             .read_snapshot(job_id)
             .ok_or_else(|| "Download job not found".to_string())?;
 
-        let validated_url = security::validate_download_url(&existing_job.url)?;
+        let target_url = normalize_browser_download_url(&existing_job.url);
+        let validated_url = security::validate_download_url(&target_url)?;
         let parsed_url = Url::parse(&validated_url).map_err(|e| format!("Invalid URL: {}", e))?;
 
         let label = browser_window_label(job_id);
@@ -1845,7 +2010,10 @@ impl DownloadManager {
         let (gen, control) = {
             let mut st = self.inner.lock().unwrap();
             st.queue.retain(|q| q != job_id);
+            st.pending_browser_queue.retain(|q| q != job_id);
+            st.active_browser_window_job = Some(job_id.to_string());
             let Some(pos) = st.jobs.iter().position(|j| j.id == job_id) else {
+                st.active_browser_window_job = None;
                 return Err("Download job not found".to_string());
             };
             st.jobs[pos].control.cancelled.store(true, Ordering::Relaxed);
@@ -1861,7 +2029,11 @@ impl DownloadManager {
             job.status = "resolving".to_string();
             job.speed_bytes = 0;
             job.error_msg.clear();
-            job.eta = "Complete download in browser window...".to_string();
+            job.eta = if start_hidden {
+                "Resolving via In-App Browser...".to_string()
+            } else {
+                "Complete download in browser window...".to_string()
+            };
             job.meta.remove("needs_browser");
             Self::emit_progress(app, &job.to_json());
             (gen_next, fresh_control)
@@ -1885,6 +2057,13 @@ impl DownloadManager {
         let job_id_nav = job_id.to_string();
         let init_url_popup = initial_url.clone();
 
+        let app_load = app.clone();
+        let mgr_load = Arc::clone(self);
+        let job_id_load = job_id.to_string();
+        let initial_url_load = initial_url.clone();
+        let did_referer_hop = Arc::new(AtomicBool::new(false));
+        let started_load = Arc::clone(&download_started);
+
         let mgr_dl = Arc::clone(self);
         let app_dl = app.clone();
         let label_dl = label.clone();
@@ -1901,17 +2080,92 @@ impl DownloadManager {
             .inner_size(1060.0, 740.0)
             .center()
             .decorations(true)
-            .focused(true)
+            .visible(!start_hidden)
+            .focused(!start_hidden)
             .on_navigation(move |nav_url| {
-                let s = nav_url.as_str();
-                let lower = s.to_ascii_lowercase();
-                if lower == "about:blank" || lower.starts_with("blob:") {
-                    return true;
+                security::validate_navigation_url_fast(nav_url.as_str())
+            })
+            .on_page_load(move |webview, payload| {
+                let event = payload.event();
+                let loaded_url = payload.url();
+                let state_str = match event {
+                    PageLoadEvent::Started => "loading",
+                    PageLoadEvent::Finished => "loaded",
+                };
+                backend::broadcast_log(
+                    &app_load,
+                    &format!(
+                        "[Downloader] [{}] In-App Browser {} -> {}",
+                        job_id_load, state_str, loaded_url
+                    ),
+                    Some("info"),
+                );
+
+                let url_lower = loaded_url.as_str().to_ascii_lowercase();
+                if start_hidden
+                    && !started_load.load(Ordering::SeqCst)
+                    && (url_lower.contains("__cf_chl_")
+                        || url_lower.contains("challenges.cloudflare.com"))
+                {
+                    let _ = webview.show();
+                    let _ = webview.unminimize();
+                    let _ = webview.set_focus();
+                    mgr_load.update_and_emit(&app_load, &job_id_load, gen, |j| {
+                        j.eta = "Bot check required in In-App Browser...".to_string();
+                    });
                 }
-                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-                    return false;
+
+                if matches!(event, PageLoadEvent::Finished) {
+                    let loaded_host = loaded_url
+                        .host_str()
+                        .unwrap_or("")
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
+                    let on_steamrip =
+                        loaded_host == "steamrip.com" || loaded_host.ends_with(".steamrip.com");
+                    if on_steamrip
+                        && is_referer_gated_host(&initial_url_load)
+                        && !did_referer_hop.swap(true, Ordering::SeqCst)
+                    {
+                        if let Ok(url_js) = serde_json::to_string(&initial_url_load) {
+                            let script = format!(
+                                "(() => {{ const a = document.createElement('a'); a.href = {}; a.referrerPolicy = 'origin'; (document.body || document.documentElement).appendChild(a); a.click(); a.remove(); }})();",
+                                url_js
+                            );
+                            backend::broadcast_log(
+                                &app_load,
+                                &format!(
+                                    "[Downloader] [{}] Re-opening {} with SteamRIP referer...",
+                                    job_id_load, initial_url_load
+                                ),
+                                Some("info"),
+                            );
+                            let _ = webview.eval(&script);
+                        }
+                    } else if (loaded_host == "buzzheavier.com"
+                        || loaded_host.ends_with(".buzzheavier.com")
+                        || loaded_host == "bzzhr.to"
+                        || loaded_host.ends_with(".bzzhr.to"))
+                        && !started_load.load(Ordering::SeqCst)
+                    {
+                        // Only triggers the download button once the real file page is loaded
+                        // and no Cloudflare/Turnstile bot check is present.
+                        let auto_dl_script = r#"(() => {
+                            if (window.__fantaDlClicked) return;
+                            setTimeout(() => {
+                                if (window.__fantaDlClicked) return;
+                                const challenge = document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-running, .cf-turnstile, #cf-challenge-running');
+                                if (challenge) return;
+                                const btn = document.querySelector('a.download-btn[hx-get], [hx-get*="/download"]');
+                                if (btn) {
+                                    window.__fantaDlClicked = true;
+                                    btn.click();
+                                }
+                            }, 350);
+                        })();"#;
+                        let _ = webview.eval(auto_dl_script);
+                    }
                 }
-                security::validate_download_url(s).is_ok()
             })
             .on_new_window(move |popup_url, _features| {
                 let url_str = popup_url.as_str();
@@ -1981,6 +2235,7 @@ impl DownloadManager {
                         j.eta = "In-App Browser downloading...".to_string();
                         j.error_msg.clear();
                         j.meta.remove("needs_browser");
+                        j.meta.insert("via_browser".into(), json!(true));
                     });
 
                     backend::broadcast_log(
@@ -1992,12 +2247,19 @@ impl DownloadManager {
                         Some("info"),
                     );
 
-                    if let Some(w) = app_dl.get_webview_window(&label_dl) {
+                    let was_visible = if let Some(w) = app_dl.get_webview_window(&label_dl) {
+                        let vis = w.is_visible().unwrap_or(false);
                         let _ = w.hide();
+                        vis
+                    } else {
+                        false
+                    };
+                    if was_visible {
+                        if let Some(main_win) = app_dl.get_webview_window("main") {
+                            let _ = main_win.set_focus();
+                        }
                     }
-                    if let Some(main_win) = app_dl.get_webview_window("main") {
-                        let _ = main_win.set_focus();
-                    }
+                    mgr_dl.release_browser_slot(&app_dl, &job_id_dl);
 
                     let poll_mgr = Arc::clone(&mgr_dl);
                     let poll_app = app_dl.clone();
@@ -2091,6 +2353,7 @@ impl DownloadManager {
                             j.total_bytes = final_size;
                             j.progress = 100.0;
                             j.speed_bytes = 0;
+                            j.meta.remove("via_browser");
                         });
 
                         backend::broadcast_log(
@@ -2120,6 +2383,7 @@ impl DownloadManager {
                             j.speed_bytes = 0;
                             j.eta.clear();
                             j.error_msg = msg.clone();
+                            j.meta.remove("via_browser");
                             j.meta.insert("needs_browser".into(), json!(true));
                         });
                     }
@@ -2129,6 +2393,48 @@ impl DownloadManager {
             })
             .build()
             .map_err(|e| format!("Failed to open In-App Download window: {}", e))?;
+
+        if start_hidden {
+            let wd_mgr = Arc::clone(self);
+            let wd_app = app.clone();
+            let wd_label = label.clone();
+            let wd_job_id = job_id.to_string();
+            let wd_control = Arc::clone(&control);
+            let wd_started = Arc::clone(&download_started);
+            let wd_finished = Arc::clone(&download_finished);
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(|| {
+                    std::thread::sleep(Duration::from_secs(6));
+                })
+                .await;
+
+                if wd_started.load(Ordering::SeqCst)
+                    || wd_finished.load(Ordering::SeqCst)
+                    || wd_mgr.is_superseded(&wd_job_id, gen, &wd_control)
+                {
+                    return;
+                }
+
+                if let Some(w) = wd_app.get_webview_window(&wd_label) {
+                    if !w.is_visible().unwrap_or(false) {
+                        backend::broadcast_log(
+                            &wd_app,
+                            &format!(
+                                "[Downloader] [{}] Showing In-App Download window for user verification...",
+                                wd_job_id
+                            ),
+                            Some("info"),
+                        );
+                        let _ = w.show();
+                        let _ = w.unminimize();
+                        let _ = w.set_focus();
+                        wd_mgr.update_and_emit(&wd_app, &wd_job_id, gen, |j| {
+                            j.eta = "Action required in In-App Browser...".to_string();
+                        });
+                    }
+                }
+            });
+        }
 
         let close_mgr = Arc::clone(self);
         let close_app = app.clone();
@@ -2153,6 +2459,7 @@ impl DownloadManager {
                         j.error_msg = msg.clone();
                         j.meta.insert("needs_browser".into(), json!(true));
                     });
+                    close_mgr.release_browser_slot(&close_app, &close_job_id);
                 }
             }
         });
@@ -2724,6 +3031,31 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_browser_download_url() {
+        assert_eq!(
+            normalize_browser_download_url("https://bzzhr.to/fkxb3ieql6v2"),
+            "https://buzzheavier.com/fkxb3ieql6v2"
+        );
+        assert_eq!(
+            normalize_browser_download_url("https://bzzhr.to/f/abc123?foo=bar"),
+            "https://buzzheavier.com/abc123"
+        );
+        assert_eq!(
+            normalize_browser_download_url("https://buzzheavier.com/abc123"),
+            "https://buzzheavier.com/abc123"
+        );
+        assert_eq!(
+            normalize_browser_download_url("https://pixeldrain.com/u/xyz789"),
+            "https://pixeldrain.com/u/xyz789"
+        );
+        assert!(is_referer_gated_host("https://buzzheavier.com/fkxb3ieql6v2"));
+        assert!(is_referer_gated_host("https://bzzhr.to/fkxb3ieql6v2"));
+        assert!(is_referer_gated_host("https://megadb.net/abc123"));
+        assert!(!is_referer_gated_host("https://pixeldrain.com/u/xyz789"));
+        assert!(!is_referer_gated_host("https://steamrip.com/"));
+    }
+
+    #[test]
     fn test_choose_browser_download_filename() {
         assert_eq!(
             choose_browser_download_filename(
@@ -2780,5 +3112,64 @@ mod tests {
             "https://evil-ad-popup.example/offer"
         ));
         assert!(!is_same_host_family("not-a-url", "https://buzzheavier.com/abc123"));
+    }
+
+    #[test]
+    fn test_browser_slot_serialization() {
+        let mgr = DownloadManager::default();
+        {
+            let mut st = mgr.inner.lock().unwrap();
+            st.jobs.push(DownloadJob::new(
+                "job_1".into(),
+                "https://buzzheavier.com/a".into(),
+                r"D:\Cache\a.rar".into(),
+                "a.rar".into(),
+                Map::new(),
+                1,
+            ));
+            st.jobs.push(DownloadJob::new(
+                "job_2".into(),
+                "https://buzzheavier.com/b".into(),
+                r"D:\Cache\b.rar".into(),
+                "b.rar".into(),
+                Map::new(),
+                2,
+            ));
+        }
+
+        // First job claims slot immediately; second queues
+        assert!(mgr.try_claim_browser_slot("job_1"));
+        assert!(mgr.try_claim_browser_slot("job_1")); // re-entrant for same job
+        assert!(!mgr.try_claim_browser_slot("job_2"));
+        assert!(!mgr.try_claim_browser_slot("job_2")); // no duplicates
+
+        // Releasing job_1 yields job_2 and clears active slot
+        assert_eq!(
+            mgr.take_next_pending_browser_job("job_1"),
+            Some("job_2".to_string())
+        );
+        assert!(mgr.try_claim_browser_slot("job_2"));
+        assert_eq!(mgr.take_next_pending_browser_job("job_2"), None);
+    }
+
+    #[test]
+    fn test_can_pause_job_blocks_via_browser() {
+        let mut normal = DownloadJob::new(
+            "job_1".into(),
+            "https://example.com/a.zip".into(),
+            r"D:\Cache\a.zip".into(),
+            "a.zip".into(),
+            Map::new(),
+            1,
+        );
+        normal.status = "downloading".into();
+        assert!(can_pause_job(&normal));
+
+        normal.meta.insert("via_browser".into(), json!(true));
+        assert!(!can_pause_job(&normal));
+
+        normal.meta.remove("via_browser");
+        normal.status = "completed".into();
+        assert!(!can_pause_job(&normal));
     }
 }

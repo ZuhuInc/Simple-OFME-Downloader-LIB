@@ -371,7 +371,7 @@ class DownloadController {
             ${job.status === 'extracting' ? `
                 <span class="download-speed-badge" style="color: var(--accent); background: rgba(212, 168, 83, 0.15);"><i class="fa-solid fa-gear fa-spin"></i> Extracting...</span>
             ` : ''}
-            ${job.status === 'downloading' ? `
+            ${job.status === 'downloading' && !job.meta?.via_browser ? `
                 <button class="btn-icon" title="Pause" onclick="window.downloadController.pauseJob('${job.id}')">
                     <i class="fa-solid fa-pause"></i>
                 </button>
@@ -412,6 +412,7 @@ class DownloadController {
         div._lastRenderedStatus = job.status;
         div._lastNeedsBrowser = Boolean(job.meta?.needs_browser);
         div._lastHasTotal = Boolean(job.total_bytes && job.total_bytes > 0);
+        div._lastViaBrowser = Boolean(job.meta?.via_browser);
 
         const percent = (job.progress || 0).toFixed(1);
         const hasTotal = div._lastHasTotal;
@@ -574,13 +575,15 @@ class DownloadController {
         const targetFolder = job.meta?.extracted_dir || job.dest_file;
         const currentHost = job.meta?.host || '';
         const needsBrowser = Boolean(job.meta?.needs_browser);
+        const viaBrowser = Boolean(job.meta?.via_browser);
         if (
             card._lastRenderedStatus !== job.status ||
             card._lastExtractedDir !== targetFolder ||
             card._lastEta !== job.eta ||
             card._lastHost !== currentHost ||
             card._lastNeedsBrowser !== needsBrowser ||
-            card._lastHasTotal !== hasTotal
+            card._lastHasTotal !== hasTotal ||
+            card._lastViaBrowser !== viaBrowser
         ) {
             card._lastRenderedStatus = job.status;
             card._lastExtractedDir = targetFolder;
@@ -588,6 +591,7 @@ class DownloadController {
             card._lastHost = currentHost;
             card._lastNeedsBrowser = needsBrowser;
             card._lastHasTotal = hasTotal;
+            card._lastViaBrowser = viaBrowser;
             const actions = card.querySelector('.download-actions');
             if (actions) {
                 actions.innerHTML = this.renderActionsHtml(job);
@@ -736,7 +740,14 @@ class DownloadController {
         if (job.status === 'extracting') return 'Unpacking to Games directory...';
         if (job.status === 'completed') return job.eta || 'Installed / Ready';
         if (job.eta) {
-            if (job.eta.startsWith('In-App Browser') || job.eta.startsWith('Complete download')) {
+            if (
+                job.eta.startsWith('In-App Browser') ||
+                job.eta.startsWith('Complete download') ||
+                job.eta.startsWith('Resolving via') ||
+                job.eta.startsWith('Waiting for In-App') ||
+                job.eta.startsWith('Bot check') ||
+                job.eta.startsWith('Action required')
+            ) {
                 return job.eta;
             }
             return 'ETA: ' + job.eta;

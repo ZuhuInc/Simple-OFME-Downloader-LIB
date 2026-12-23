@@ -791,6 +791,48 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Non-blocking navigation URL validator for WebView2 `on_navigation`.
+/// Avoids synchronous DNS resolution on the UI thread while allowing
+/// `about:blank`, `blob:`, `data:`, and non-local/non-private `http`/`https` URLs.
+pub fn validate_navigation_url_fast(url: &str) -> bool {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("blob:") || lower.starts_with("data:") {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host_unbracketed = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        return !is_forbidden_ip(ip);
+    }
+    let hostname = host_unbracketed.to_ascii_lowercase();
+    let hostname = hostname.trim_end_matches('.');
+    if hostname.is_empty()
+        || hostname == "localhost"
+        || hostname.ends_with(".localhost")
+        || hostname.ends_with(".local")
+        || hostname == "metadata.google.internal"
+    {
+        return false;
+    }
+    true
+}
+
 /// Validates download URLs against SSRF: requires `http`/`https` scheme and
 /// blocks localhost, local domains, and loopback/private/link-local/reserved IPs.
 pub fn validate_download_url(url: &str) -> Result<String, String> {
@@ -1003,6 +1045,21 @@ mod tests {
         assert!(validate_download_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_download_url("ftp://example.com/game.zip").is_err());
         assert!(validate_download_url("https://93.184.216.34/game.zip").is_ok());
+    }
+
+    #[test]
+    fn test_validate_navigation_url_fast() {
+        assert!(validate_navigation_url_fast("about:blank"));
+        assert!(validate_navigation_url_fast("blob:https://bzzhr.to/1234"));
+        assert!(validate_navigation_url_fast("data:text/html,ok"));
+        assert!(validate_navigation_url_fast("https://challenges.cloudflare.com/turnstile"));
+        assert!(validate_navigation_url_fast("https://bzzhr.to/fkxb3ieql6v2"));
+        assert!(!validate_navigation_url_fast("file:///C:/Windows/win.ini"));
+        assert!(!validate_navigation_url_fast("javascript:alert(1)"));
+        assert!(!validate_navigation_url_fast("http://127.0.0.1:5004/api/status"));
+        assert!(!validate_navigation_url_fast("http://localhost:1430/"));
+        assert!(!validate_navigation_url_fast("http://192.168.1.1/"));
+        assert!(!validate_navigation_url_fast("http://[::1]/"));
     }
 
     #[test]
