@@ -74,6 +74,7 @@
         openPath: (targetPath) => invoke('open_path', { targetPath: targetPath || '' }),
         showItemInFolder: (itemPath) => invoke('show_item_in_folder', { itemPath: itemPath || '' }),
         openExternal: (url) => invoke('open_external', { url: url || '' }),
+        openDownloadWindow: (jobId) => invoke('rust_open_download_window', { jobId: String(jobId || '') }),
         onBackendLog: (callback) => subscribeEvent('backend-log', callback),
         getInitialLogs: () => invoke('get_initial_logs'),
         getExtractorStatus: () => invoke('rust_get_extractor_status'),

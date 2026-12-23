@@ -329,9 +329,45 @@ class DownloadController {
             </div>
         ` : '';
 
+        const canInAppDownload = Boolean(
+            job.url && window.api && typeof window.api.openDownloadWindow === 'function'
+        );
+        const needsBrowser = Boolean(job.meta?.needs_browser);
+        const hasTotal = Boolean(job.total_bytes && job.total_bytes > 0);
+        const showPercentBadge = this.showPercent && (
+            (job.status === 'downloading' && hasTotal) ||
+            job.status === 'paused' ||
+            job.status === 'completed'
+        );
+
+        let errorActionsHtml = '';
+        if (job.status === 'error') {
+            if (canInAppDownload && needsBrowser) {
+                errorActionsHtml = `
+                    <button class="btn btn-sm btn-primary" title="Open in built-in browser to complete Cloudflare check and download" onclick="window.downloadController.openInAppDownload('${job.id}')">
+                        <i class="fa-solid fa-window-restore"></i> In-App Download
+                    </button>
+                    <button class="btn btn-sm btn-secondary" title="Retry this download part" onclick="window.downloadController.retryJob('${job.id}')">
+                        <i class="fa-solid fa-arrows-rotate"></i> Retry
+                    </button>
+                `;
+            } else {
+                errorActionsHtml = `
+                    <button class="btn btn-sm btn-primary" title="Retry this download part" onclick="window.downloadController.retryJob('${job.id}')">
+                        <i class="fa-solid fa-arrows-rotate"></i> Retry
+                    </button>
+                    ${canInAppDownload ? `
+                        <button class="btn btn-sm btn-secondary" title="Open in built-in browser to complete download" onclick="window.downloadController.openInAppDownload('${job.id}')">
+                            <i class="fa-solid fa-window-restore"></i> In-App Download
+                        </button>
+                    ` : ''}
+                `;
+            }
+        }
+
         return `
             <span class="download-speed-badge" style="${(this.showSpeed && job.status === 'downloading') ? '' : 'display: none;'}">${speedFormatted}</span>
-            <span class="download-percent-badge" style="${(this.showPercent && (job.status === 'downloading' || job.status === 'paused' || job.status === 'completed')) ? '' : 'display: none;'}">${percent}%</span>
+            <span class="download-percent-badge" style="${showPercentBadge ? '' : 'display: none;'}">${percent}%</span>
             ${job.status === 'extracting' ? `
                 <span class="download-speed-badge" style="color: var(--accent); background: rgba(212, 168, 83, 0.15);"><i class="fa-solid fa-gear fa-spin"></i> Extracting...</span>
             ` : ''}
@@ -345,11 +381,7 @@ class DownloadController {
                 </button>
             ` : '')}
             ${switchSourceHtml}
-            ${job.status === 'error' ? `
-                <button class="btn btn-sm btn-primary" title="Retry this download part" onclick="window.downloadController.retryJob('${job.id}')">
-                    <i class="fa-solid fa-arrows-rotate"></i> Retry
-                </button>
-            ` : ''}
+            ${errorActionsHtml}
             ${job.status === 'error' && job.url ? `
                 <button class="btn btn-sm btn-secondary" title="Open Link in Browser" onclick="window.downloadController.openExternalUrl('${job.url}')">
                     <i class="fa-solid fa-arrow-up-right-from-square"></i> Open Link
@@ -378,8 +410,17 @@ class DownloadController {
         div.className = `glass-card download-card status-${job.status}`;
         div.id = `job-${job.id}`;
         div._lastRenderedStatus = job.status;
+        div._lastNeedsBrowser = Boolean(job.meta?.needs_browser);
+        div._lastHasTotal = Boolean(job.total_bytes && job.total_bytes > 0);
 
         const percent = (job.progress || 0).toFixed(1);
+        const hasTotal = div._lastHasTotal;
+        const isIndeterminate = (
+            job.status === 'resolving' ||
+            job.status === 'connecting' ||
+            job.status === 'extracting' ||
+            (job.status === 'downloading' && !hasTotal)
+        );
         const cleanJobId = String(job.id || '').replace(/^job_/i, '');
         const title = job.meta?.title || job.filename || `Download #${cleanJobId}`;
 
@@ -388,7 +429,7 @@ class DownloadController {
             switch(status) {
                 case 'resolving': return 'RESOLVING LINK...';
                 case 'connecting': return 'CONNECTING TO STREAM...';
-                case 'downloading': return `DOWNLOADING${pctStr}`;
+                case 'downloading': return `DOWNLOADING${hasTotal ? pctStr : ''}`;
                 case 'extracting': return 'EXTRACTING ARCHIVE...';
                 case 'completed':
                     if (job.eta && job.eta.includes('Waiting for')) return 'WAITING FOR ALL PARTS';
@@ -443,11 +484,11 @@ class DownloadController {
                 </div>
             </div>
             <div class="download-progress-bar">
-                <div class="progress-bar-fill ${job.status === 'error' ? 'bg-danger' : (job.status === 'resolving' || job.status === 'connecting' || job.status === 'extracting' ? 'progress-indeterminate' : '')}" style="width: ${job.status === 'completed' ? 100 : percent}%;"></div>
+                <div class="progress-bar-fill ${job.status === 'error' ? 'bg-danger' : (isIndeterminate ? 'progress-indeterminate' : '')}" style="width: ${job.status === 'completed' || isIndeterminate ? 100 : percent}%;"></div>
             </div>
             <div class="download-card-footer">
                 <span class="download-status-label status-text-${job.status}">${getStatusText(job.status, percent)}</span>
-                <span class="download-eta">${job.status === 'extracting' ? 'Unpacking to Games directory...' : (job.status === 'completed' ? (job.eta || 'Installed / Ready') : (job.eta ? 'ETA: ' + job.eta : (job.error_msg ? 'Failed' : (job.status === 'resolving' ? 'Resolving host link' : ''))))}</span>
+                <span class="download-eta">${this.formatEtaText(job)}</span>
             </div>
         `;
         return div;
@@ -463,13 +504,20 @@ class DownloadController {
         card.className = `glass-card download-card status-${job.status}`;
 
         const percent = (job.progress || 0).toFixed(1);
+        const hasTotal = Boolean(job.total_bytes && job.total_bytes > 0);
+        const isIndeterminate = (
+            job.status === 'resolving' ||
+            job.status === 'connecting' ||
+            job.status === 'extracting' ||
+            (job.status === 'downloading' && !hasTotal)
+        );
         const fill = card.querySelector('.progress-bar-fill');
         if (fill) {
-            fill.style.width = `${job.status === 'completed' ? 100 : percent}%`;
+            fill.style.width = `${job.status === 'completed' || isIndeterminate ? 100 : percent}%`;
             if (job.status === 'error') fill.classList.add('bg-danger');
             else fill.classList.remove('bg-danger');
 
-            if (job.status === 'resolving' || job.status === 'connecting' || job.status === 'extracting') {
+            if (isIndeterminate) {
                 fill.classList.add('progress-indeterminate');
             } else {
                 fill.classList.remove('progress-indeterminate');
@@ -488,7 +536,7 @@ class DownloadController {
 
         const percentBadge = card.querySelector('.download-percent-badge');
         if (percentBadge) {
-            if (this.showPercent && (job.status === 'downloading' || job.status === 'paused' || job.status === 'completed')) {
+            if (this.showPercent && ((job.status === 'downloading' && hasTotal) || job.status === 'paused' || job.status === 'completed')) {
                 percentBadge.style.display = 'inline-flex';
                 percentBadge.textContent = `${percent}%`;
             } else {
@@ -504,6 +552,9 @@ class DownloadController {
                 if (job.eta && job.eta.includes('Waiting for')) statusLabel.textContent = 'WAITING FOR ALL PARTS';
                 else if (job.eta && job.eta.includes('Extraction Failed')) statusLabel.textContent = 'EXTRACTION FAILED';
                 else statusLabel.textContent = 'INSTALLED / READY';
+            } else if (job.status === 'downloading') {
+                const pctStr = (this.showPercent && hasTotal) ? ` (${percent}%)` : '';
+                statusLabel.textContent = `DOWNLOADING${pctStr}`;
             } else {
                 const pctStr = this.showPercent ? ` (${percent}%)` : '';
                 statusLabel.textContent = `${job.status.toUpperCase()}${pctStr}`;
@@ -517,16 +568,26 @@ class DownloadController {
 
         const eta = card.querySelector('.download-eta');
         if (eta) {
-            eta.textContent = job.status === 'extracting' ? 'Unpacking to Games directory...' : (job.status === 'completed' ? (job.eta || 'Installed / Ready') : (job.eta ? 'ETA: ' + job.eta : (job.error_msg ? 'Failed' : '')));
+            eta.textContent = this.formatEtaText(job);
         }
 
         const targetFolder = job.meta?.extracted_dir || job.dest_file;
         const currentHost = job.meta?.host || '';
-        if (card._lastRenderedStatus !== job.status || card._lastExtractedDir !== targetFolder || card._lastEta !== job.eta || card._lastHost !== currentHost) {
+        const needsBrowser = Boolean(job.meta?.needs_browser);
+        if (
+            card._lastRenderedStatus !== job.status ||
+            card._lastExtractedDir !== targetFolder ||
+            card._lastEta !== job.eta ||
+            card._lastHost !== currentHost ||
+            card._lastNeedsBrowser !== needsBrowser ||
+            card._lastHasTotal !== hasTotal
+        ) {
             card._lastRenderedStatus = job.status;
             card._lastExtractedDir = targetFolder;
             card._lastEta = job.eta;
             card._lastHost = currentHost;
+            card._lastNeedsBrowser = needsBrowser;
+            card._lastHasTotal = hasTotal;
             const actions = card.querySelector('.download-actions');
             if (actions) {
                 actions.innerHTML = this.renderActionsHtml(job);
@@ -669,6 +730,40 @@ class DownloadController {
         }
         const mb = bytesPerSec / (1024 * 1024);
         return `${mb.toFixed(1)} MB/s`;
+    }
+
+    formatEtaText(job) {
+        if (job.status === 'extracting') return 'Unpacking to Games directory...';
+        if (job.status === 'completed') return job.eta || 'Installed / Ready';
+        if (job.eta) {
+            if (job.eta.startsWith('In-App Browser') || job.eta.startsWith('Complete download')) {
+                return job.eta;
+            }
+            return 'ETA: ' + job.eta;
+        }
+        if (job.error_msg) return 'Failed';
+        if (job.status === 'resolving') return 'Resolving host link';
+        return '';
+    }
+
+    async openInAppDownload(jobId) {
+        if (!window.api || typeof window.api.openDownloadWindow !== 'function') {
+            window.uiController?.showToast('In-App Download is only available in the desktop app.', 'warning');
+            return;
+        }
+        try {
+            const res = await window.api.openDownloadWindow(jobId);
+            if (res && res.success) {
+                window.uiController?.showToast(
+                    'In-App Download window opened — complete the check and click Download.',
+                    'info'
+                );
+            } else {
+                window.uiController?.showToast(res?.error || 'Could not open In-App Download window.', 'danger');
+            }
+        } catch (err) {
+            window.uiController?.showToast(`In-App Download failed: ${err?.message || err}`, 'danger');
+        }
     }
 
     openExternalUrl(url) {

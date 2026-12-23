@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::webview::{DownloadEvent, NewWindowResponse};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub fn sanitize_filename(filename: &str) -> String {
     if filename.trim().is_empty() {
@@ -49,6 +50,96 @@ pub fn sanitize_filename(filename: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn browser_window_label(job_id: &str) -> String {
+    let clean: String = job_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("dl-browser-{}", clean)
+}
+
+pub fn choose_browser_download_filename(
+    current_filename: &str,
+    suggested_filename: Option<&str>,
+    is_multipart: bool,
+) -> String {
+    const KNOWN_EXTS: &[&str] = &[".rar", ".zip", ".7z", ".iso", ".bin", ".tar", ".gz", ".exe"];
+    let fallback = sanitize_filename(current_filename);
+
+    let Some(raw_suggested) = suggested_filename.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    let clean_suggested = sanitize_filename(raw_suggested);
+    let lower = clean_suggested.to_ascii_lowercase();
+    let has_known_ext = KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext));
+    let is_valid = !clean_suggested.is_empty() && lower != "download.bin" && has_known_ext;
+
+    if !is_valid {
+        return fallback;
+    }
+    if is_multipart {
+        if parse_multipart_number(&clean_suggested).is_some() {
+            clean_suggested
+        } else {
+            fallback
+        }
+    } else {
+        clean_suggested
+    }
+}
+
+fn registrable_domain(host: &str) -> String {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return h;
+    }
+    let parts: Vec<&str> = h.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        h
+    }
+}
+
+fn known_host_family(host: &str) -> Option<&'static str> {
+    let reg = registrable_domain(host);
+    if reg == "buzzheavier.com" || reg == "bzzhr.to" {
+        return Some("buzzheavier");
+    }
+    if reg == "fileditch.com" || reg.starts_with("fileditchfiles.") || host.to_ascii_lowercase().contains("fileditchfiles") {
+        return Some("fileditch");
+    }
+    None
+}
+
+pub fn is_same_host_family(initial_url: &str, candidate_url: &str) -> bool {
+    let (Ok(init), Ok(cand)) = (reqwest::Url::parse(initial_url), reqwest::Url::parse(candidate_url)) else {
+        return false;
+    };
+    let (Some(h_init_raw), Some(h_cand_raw)) = (init.host_str(), cand.host_str()) else {
+        return false;
+    };
+    let h_init = h_init_raw.trim_end_matches('.').to_ascii_lowercase();
+    let h_cand = h_cand_raw.trim_end_matches('.').to_ascii_lowercase();
+    if h_init == h_cand {
+        return true;
+    }
+    if registrable_domain(&h_init) == registrable_domain(&h_cand) {
+        return true;
+    }
+    if let (Some(fa), Some(fb)) = (known_host_family(&h_init), known_host_family(&h_cand)) {
+        return fa == fb;
+    }
+    false
 }
 
 pub fn parse_size_str(raw: &Value) -> u64 {
@@ -721,8 +812,14 @@ impl DownloadManager {
         };
 
         if let Some((dest_file, json_val)) = removed {
+            let label = browser_window_label(job_id);
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.close();
+            }
             let part = format!("{}.part", dest_file);
             let _ = fs::remove_file(part);
+            let crdl = format!("{}.crdownload", dest_file);
+            let _ = fs::remove_file(crdl);
             backend::broadcast_log(
                 app,
                 &format!("[Downloader] [{}] Cancelled by user.", job_id),
@@ -754,6 +851,7 @@ impl DownloadManager {
                 }
                 job.status = "queued".to_string();
                 job.error_msg.clear();
+                job.meta.remove("needs_browser");
                 job.control = Arc::new(JobControl::new());
                 job.generation = gen_next;
                 result_pair = Some((job.url.clone(), job.to_json()));
@@ -849,6 +947,7 @@ impl DownloadManager {
                     st.generation_counter += 1;
                     let gen_next = st.generation_counter;
                     let mut new_meta = st.jobs[pos].meta.clone();
+                    new_meta.remove("needs_browser");
                     new_meta.insert("host".into(), json!(new_host));
                     let mut fresh = DownloadJob::new(
                         sj.id.clone(),
@@ -1438,12 +1537,16 @@ impl DownloadManager {
                     .get("cf-mitigated")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                let msg = if status_code == 403
+                let url_low = download_url.to_ascii_lowercase();
+                let is_cf_gated = (status_code == 403 || status_code == 503)
                     && (server_hdr.contains("cloudflare")
-                        || cf_mit == "challenge"
-                        || download_url.to_ascii_lowercase().contains("fileditch"))
-                {
-                    "Host blocked direct download (Cloudflare Challenge 403). Try PixelDrain or GoFile, or click 'Open Link'.".to_string()
+                        || cf_mit.eq_ignore_ascii_case("challenge")
+                        || url_low.contains("buzzheavier")
+                        || url_low.contains("bzzhr.to")
+                        || url_low.contains("fileditch")
+                        || url_low.contains("megadb"));
+                let msg = if is_cf_gated {
+                    "Host blocked direct download (Cloudflare/browser check). Click 'In-App Download' to complete via built-in browser.".to_string()
                 } else {
                     format!("Server returned HTTP {}", status_code)
                 };
@@ -1451,6 +1554,9 @@ impl DownloadManager {
                 self.update_and_emit(app, job_id, gen, |j| {
                     j.status = "error".to_string();
                     j.error_msg = msg.clone();
+                    if is_cf_gated {
+                        j.meta.insert("needs_browser".into(), json!(true));
+                    }
                 });
                 return;
             }
@@ -1496,11 +1602,12 @@ impl DownloadManager {
 
             if content_type.starts_with("text/html") && (total_expected < 100_000 || content_length == 0) {
                 let _ = fs::remove_file(&active_part_path);
-                let msg = "Download link resolved to an HTML webpage rather than a direct archive stream. Check hoster link or token.".to_string();
+                let msg = "Download link returned an HTML page (Cloudflare/browser check). Click 'In-App Download' to complete via built-in browser.".to_string();
                 backend::broadcast_log(app, &format!("[Downloader] [{}] ERROR: {}", job_id, msg), Some("danger"));
                 self.update_and_emit(app, job_id, gen, |j| {
                     j.status = "error".to_string();
                     j.error_msg = msg.clone();
+                    j.meta.insert("needs_browser".into(), json!(true));
                 });
                 return;
             }
@@ -1519,6 +1626,7 @@ impl DownloadManager {
                 j.total_bytes = total_expected;
                 j.downloaded_bytes = existing_size;
                 j.status = "downloading".to_string();
+                j.meta.remove("needs_browser");
             });
             backend::broadcast_log(
                 app,
@@ -1663,6 +1771,412 @@ impl DownloadManager {
                 Some("success"),
             );
         }
+
+        self.run_post_download_extract(app, job_id, gen, cfg_auto_extract, cfg_auto_delete)
+            .await;
+    }
+
+    pub async fn finalize_and_extract_job(self: &Arc<Self>, app: &AppHandle, job_id: &str, gen: u64) {
+        let (cfg_auto_extract, cfg_auto_delete, concurrency) = {
+            let state = app.state::<AppState>();
+            let cfg = state.config.lock().unwrap();
+            let ae = cfg
+                .settings
+                .get("auto_extract")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let ad = cfg
+                .settings
+                .get("auto_delete_archive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let conc = cfg
+                .settings
+                .get("concurrent_downloads")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            (ae, ad, conc)
+        };
+        self.run_post_download_extract(app, job_id, gen, cfg_auto_extract, cfg_auto_delete)
+            .await;
+        self.check_queue(app, concurrency);
+    }
+
+    pub fn open_download_window(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        job_id: &str,
+    ) -> Result<Value, String> {
+        let existing_job = self
+            .read_snapshot(job_id)
+            .ok_or_else(|| "Download job not found".to_string())?;
+
+        let validated_url = security::validate_download_url(&existing_job.url)?;
+        let parsed_url = Url::parse(&validated_url).map_err(|e| format!("Invalid URL: {}", e))?;
+
+        let label = browser_window_label(job_id);
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(json!({ "success": true, "reused": true, "label": label }));
+        }
+
+        let download_dir = {
+            let state = app.state::<AppState>();
+            let mut cfg = state.config.lock().unwrap();
+            cfg.bind_app(app);
+            cfg.reload_if_changed();
+            Self::resolve_download_dir(&cfg)
+        };
+        let _ = fs::create_dir_all(&download_dir);
+
+        let is_multipart = Self::is_multipart_job(&existing_job);
+        let initial_url = validated_url.clone();
+        let initial_filename = existing_job.filename.clone();
+        let title = existing_job
+            .meta
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&existing_job.filename)
+            .to_string();
+
+        let (gen, control) = {
+            let mut st = self.inner.lock().unwrap();
+            st.queue.retain(|q| q != job_id);
+            let Some(pos) = st.jobs.iter().position(|j| j.id == job_id) else {
+                return Err("Download job not found".to_string());
+            };
+            st.jobs[pos].control.cancelled.store(true, Ordering::Relaxed);
+            st.jobs[pos].control.paused.store(false, Ordering::Relaxed);
+
+            st.generation_counter += 1;
+            let gen_next = st.generation_counter;
+            let fresh_control = Arc::new(JobControl::new());
+
+            let job = &mut st.jobs[pos];
+            job.generation = gen_next;
+            job.control = Arc::clone(&fresh_control);
+            job.status = "resolving".to_string();
+            job.speed_bytes = 0;
+            job.error_msg.clear();
+            job.eta = "Complete download in browser window...".to_string();
+            job.meta.remove("needs_browser");
+            Self::emit_progress(app, &job.to_json());
+            (gen_next, fresh_control)
+        };
+
+        backend::broadcast_log(
+            app,
+            &format!(
+                "[Downloader] [{}] Opening In-App Download browser for '{}': {}",
+                job_id, title, initial_url
+            ),
+            Some("info"),
+        );
+
+        let download_started = Arc::new(AtomicBool::new(false));
+        let download_finished = Arc::new(AtomicBool::new(false));
+        let active_dest: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let app_nav = app.clone();
+        let label_nav = label.clone();
+        let job_id_nav = job_id.to_string();
+        let init_url_popup = initial_url.clone();
+
+        let mgr_dl = Arc::clone(self);
+        let app_dl = app.clone();
+        let label_dl = label.clone();
+        let job_id_dl = job_id.to_string();
+        let control_dl = Arc::clone(&control);
+        let dl_dir_cb = download_dir.clone();
+        let old_dest = existing_job.dest_file.clone();
+        let started_dl = Arc::clone(&download_started);
+        let finished_dl = Arc::clone(&download_finished);
+        let active_dest_cb = Arc::clone(&active_dest);
+
+        let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+            .title(format!("In-App Download — {}", title))
+            .inner_size(1060.0, 740.0)
+            .center()
+            .decorations(true)
+            .focused(true)
+            .on_navigation(move |nav_url| {
+                let s = nav_url.as_str();
+                let lower = s.to_ascii_lowercase();
+                if lower == "about:blank" || lower.starts_with("blob:") {
+                    return true;
+                }
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    return false;
+                }
+                security::validate_download_url(s).is_ok()
+            })
+            .on_new_window(move |popup_url, _features| {
+                let url_str = popup_url.as_str();
+                if security::validate_download_url(url_str).is_ok()
+                    && is_same_host_family(&init_url_popup, url_str)
+                {
+                    if let Some(w) = app_nav.get_webview_window(&label_nav) {
+                        let _ = w.navigate(popup_url);
+                    }
+                } else {
+                    let host = popup_url.host_str().unwrap_or("unknown");
+                    backend::broadcast_log(
+                        &app_nav,
+                        &format!("[Downloader] [{}] Blocked popup window: {}", job_id_nav, host),
+                        Some("warning"),
+                    );
+                }
+                NewWindowResponse::Deny
+            })
+            .on_download(move |_webview, event| match event {
+                DownloadEvent::Requested { url, destination } => {
+                    if security::validate_download_url(url.as_str()).is_err() {
+                        backend::broadcast_log(
+                            &app_dl,
+                            &format!(
+                                "[Downloader] [{}] Blocked unsafe browser download URL: {}",
+                                job_id_dl, url
+                            ),
+                            Some("danger"),
+                        );
+                        return false;
+                    }
+                    if started_dl.swap(true, Ordering::SeqCst) {
+                        return false;
+                    }
+
+                    let suggested = destination
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string());
+                    let final_fn = choose_browser_download_filename(
+                        &initial_filename,
+                        suggested.as_deref(),
+                        is_multipart,
+                    );
+                    let target_path = dl_dir_cb.join(&final_fn);
+                    let target_str = target_path.to_string_lossy().to_string();
+
+                    let _ = fs::remove_file(&target_path);
+                    let _ = fs::remove_file(format!("{}.crdownload", target_str));
+                    if !old_dest.is_empty() {
+                        let _ = fs::remove_file(format!("{}.part", old_dest));
+                    }
+
+                    *destination = target_path.clone();
+                    if let Ok(mut guard) = active_dest_cb.lock() {
+                        *guard = Some(target_path.clone());
+                    }
+
+                    mgr_dl.update_and_emit(&app_dl, &job_id_dl, gen, |j| {
+                        j.filename = final_fn.clone();
+                        j.dest_file = target_str.clone();
+                        j.status = "downloading".to_string();
+                        j.progress = 0.0;
+                        j.downloaded_bytes = 0;
+                        j.total_bytes = 0;
+                        j.speed_bytes = 0;
+                        j.eta = "In-App Browser downloading...".to_string();
+                        j.error_msg.clear();
+                        j.meta.remove("needs_browser");
+                    });
+
+                    backend::broadcast_log(
+                        &app_dl,
+                        &format!(
+                            "[Downloader] [{}] In-App Browser download started -> {}",
+                            job_id_dl, target_str
+                        ),
+                        Some("info"),
+                    );
+
+                    if let Some(w) = app_dl.get_webview_window(&label_dl) {
+                        let _ = w.hide();
+                    }
+                    if let Some(main_win) = app_dl.get_webview_window("main") {
+                        let _ = main_win.set_focus();
+                    }
+
+                    let poll_mgr = Arc::clone(&mgr_dl);
+                    let poll_app = app_dl.clone();
+                    let poll_job_id = job_id_dl.clone();
+                    let poll_control = Arc::clone(&control_dl);
+                    let poll_finished = Arc::clone(&finished_dl);
+                    let poll_target = target_path.clone();
+                    let poll_crdl = PathBuf::from(format!("{}.crdownload", target_str));
+
+                    tauri::async_runtime::spawn(async move {
+                        let mut last_bytes: u64 = 0;
+                        let mut last_time = Instant::now();
+                        while !poll_finished.load(Ordering::SeqCst)
+                            && !poll_mgr.is_superseded(&poll_job_id, gen, &poll_control)
+                        {
+                            let _ = tauri::async_runtime::spawn_blocking(|| {
+                                std::thread::sleep(Duration::from_millis(500));
+                            })
+                            .await;
+
+                            if poll_finished.load(Ordering::SeqCst)
+                                || poll_mgr.is_superseded(&poll_job_id, gen, &poll_control)
+                            {
+                                break;
+                            }
+
+                            let bytes_now = fs::metadata(&poll_crdl)
+                                .or_else(|_| fs::metadata(&poll_target))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let elapsed = last_time.elapsed().as_secs_f64();
+                            if elapsed >= 0.4 {
+                                let delta = bytes_now.saturating_sub(last_bytes);
+                                let speed = (delta as f64 / elapsed) as u64;
+                                last_bytes = bytes_now;
+                                last_time = Instant::now();
+
+                                poll_mgr.update_and_emit(&poll_app, &poll_job_id, gen, |j| {
+                                    j.downloaded_bytes = bytes_now;
+                                    j.speed_bytes = speed;
+                                    j.eta = format!(
+                                        "In-App Browser ({})",
+                                        format_bytes_human(bytes_now)
+                                    );
+                                });
+                            }
+                        }
+                    });
+
+                    true
+                }
+                DownloadEvent::Finished { url: _, path, success } => {
+                    finished_dl.store(true, Ordering::SeqCst);
+                    if let Some(w) = app_dl.get_webview_window(&label_dl) {
+                        let _ = w.close();
+                    }
+
+                    if mgr_dl.is_superseded(&job_id_dl, gen, &control_dl) {
+                        if let Some(p) = path {
+                            let _ = fs::remove_file(p);
+                        }
+                        return true;
+                    }
+
+                    if success {
+                        let final_path = path.or_else(|| {
+                            active_dest_cb.lock().ok().and_then(|g| g.clone())
+                        });
+                        let final_size = final_path
+                            .as_ref()
+                            .and_then(|p| fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let final_path_str = final_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let final_name = final_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string());
+
+                        mgr_dl.update_and_emit(&app_dl, &job_id_dl, gen, |j| {
+                            if !final_path_str.is_empty() {
+                                j.dest_file = final_path_str.clone();
+                            }
+                            if let Some(ref fn_name) = final_name {
+                                j.filename = fn_name.clone();
+                            }
+                            j.downloaded_bytes = final_size;
+                            j.total_bytes = final_size;
+                            j.progress = 100.0;
+                            j.speed_bytes = 0;
+                        });
+
+                        backend::broadcast_log(
+                            &app_dl,
+                            &format!(
+                                "[Downloader] [{}] In-App Browser download SUCCESS: {} (100%)",
+                                job_id_dl, final_path_str
+                            ),
+                            Some("success"),
+                        );
+
+                        let ext_mgr = Arc::clone(&mgr_dl);
+                        let ext_app = app_dl.clone();
+                        let ext_job_id = job_id_dl.clone();
+                        tauri::async_runtime::spawn(async move {
+                            ext_mgr.finalize_and_extract_job(&ext_app, &ext_job_id, gen).await;
+                        });
+                    } else {
+                        let msg = "In-App Browser download was interrupted or failed. Click 'In-App Download' to try again.".to_string();
+                        backend::broadcast_log(
+                            &app_dl,
+                            &format!("[Downloader] [{}] ERROR: {}", job_id_dl, msg),
+                            Some("danger"),
+                        );
+                        mgr_dl.update_and_emit(&app_dl, &job_id_dl, gen, |j| {
+                            j.status = "error".to_string();
+                            j.speed_bytes = 0;
+                            j.eta.clear();
+                            j.error_msg = msg.clone();
+                            j.meta.insert("needs_browser".into(), json!(true));
+                        });
+                    }
+                    true
+                }
+                _ => false,
+            })
+            .build()
+            .map_err(|e| format!("Failed to open In-App Download window: {}", e))?;
+
+        let close_mgr = Arc::clone(self);
+        let close_app = app.clone();
+        let close_job_id = job_id.to_string();
+        let close_control = Arc::clone(&control);
+        let close_started = Arc::clone(&download_started);
+        win.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                if !close_started.load(Ordering::SeqCst)
+                    && !close_mgr.is_superseded(&close_job_id, gen, &close_control)
+                {
+                    let msg = "In-App Browser closed before download started. Click 'In-App Download' to try again.".to_string();
+                    backend::broadcast_log(
+                        &close_app,
+                        &format!("[Downloader] [{}] {}", close_job_id, msg),
+                        Some("warning"),
+                    );
+                    close_mgr.update_and_emit(&close_app, &close_job_id, gen, |j| {
+                        j.status = "error".to_string();
+                        j.speed_bytes = 0;
+                        j.eta.clear();
+                        j.error_msg = msg.clone();
+                        j.meta.insert("needs_browser".into(), json!(true));
+                    });
+                }
+            }
+        });
+
+        Ok(json!({ "success": true, "reused": false, "label": label }))
+    }
+
+    async fn run_post_download_extract(
+        &self,
+        app: &AppHandle,
+        job_id: &str,
+        gen: u64,
+        cfg_auto_extract: bool,
+        cfg_auto_delete: bool,
+    ) {
+        let Some(job) = self.read_snapshot(job_id) else {
+            return;
+        };
+        let title = job
+            .meta
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&job.filename)
+            .to_string();
 
         // Step 4: Native Rust Auto-Extraction
         let auto_extract = job
@@ -2198,5 +2712,73 @@ mod tests {
         assert_eq!(siblings.len(), 2);
         assert_eq!(siblings[0].id, "job_1");
         assert_eq!(siblings[1].id, "job_2");
+    }
+
+    #[test]
+    fn test_browser_window_label() {
+        assert_eq!(browser_window_label("job_42"), "dl-browser-job_42");
+        assert_eq!(
+            browser_window_label("job/1:evil test"),
+            "dl-browser-job_1_evil_test"
+        );
+    }
+
+    #[test]
+    fn test_choose_browser_download_filename() {
+        assert_eq!(
+            choose_browser_download_filename(
+                "CoolGame_Game.rar",
+                Some("CoolGame-SteamRIP.com.zip"),
+                false
+            ),
+            "CoolGame-SteamRIP.com.zip"
+        );
+        assert_eq!(
+            choose_browser_download_filename("CoolGame_Game.rar", Some("download.bin"), false),
+            "CoolGame_Game.rar"
+        );
+        assert_eq!(
+            choose_browser_download_filename("CoolGame_Game.rar", Some("page.html"), false),
+            "CoolGame_Game.rar"
+        );
+        // Multipart keeps current filename when suggested lacks part number
+        assert_eq!(
+            choose_browser_download_filename(
+                "CoolGame.part1.rar",
+                Some("CoolGame-Full.rar"),
+                true
+            ),
+            "CoolGame.part1.rar"
+        );
+        // Multipart accepts suggested when it contains a part number
+        assert_eq!(
+            choose_browser_download_filename(
+                "CoolGame.part1.rar",
+                Some("CoolGame.part01.rar"),
+                true
+            ),
+            "CoolGame.part01.rar"
+        );
+    }
+
+    #[test]
+    fn test_is_same_host_family() {
+        assert!(is_same_host_family(
+            "https://buzzheavier.com/abc123",
+            "https://ts.buzzheavier.com/d/abc123"
+        ));
+        assert!(is_same_host_family(
+            "https://buzzheavier.com/abc123",
+            "https://bzzhr.to/abc123"
+        ));
+        assert!(is_same_host_family(
+            "https://fileditch.com/file/123",
+            "https://fileditchfiles.st/balpha10/123/game.rar"
+        ));
+        assert!(!is_same_host_family(
+            "https://buzzheavier.com/abc123",
+            "https://evil-ad-popup.example/offer"
+        ));
+        assert!(!is_same_host_family("not-a-url", "https://buzzheavier.com/abc123"));
     }
 }

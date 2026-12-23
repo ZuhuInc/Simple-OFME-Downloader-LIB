@@ -1811,9 +1811,27 @@ fn rust_switch_download_source(
     Ok(res)
 }
 
+fn close_all_download_windows(app: &AppHandle) {
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("dl-browser-") {
+            let _ = win.close();
+        }
+    }
+}
+
+#[tauri::command]
+fn rust_open_download_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Value, String> {
+    state.downloader.open_download_window(&app, job_id.trim())
+}
+
 #[tauri::command]
 fn close_app(app: AppHandle) {
     backend::stop_backend(&app);
+    close_all_download_windows(&app);
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.close();
     }
@@ -1923,6 +1941,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
                     let app_handle = window.app_handle();
                     backend::stop_backend(app_handle);
+                    close_all_download_windows(app_handle);
                     if let Some(overlay) = app_handle.get_webview_window("overlay") {
                         let _ = overlay.close();
                     }
@@ -1974,6 +1993,7 @@ pub fn run() {
             rust_cancel_download,
             rust_retry_download,
             rust_switch_download_source,
+            rust_open_download_window,
             close_app,
             show_achievement_overlay,
             hide_achievement_overlay
